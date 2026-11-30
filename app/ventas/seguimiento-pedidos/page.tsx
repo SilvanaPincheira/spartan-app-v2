@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /* ============================================================
    TIPOS
@@ -54,6 +54,16 @@ type Usuario = {
   nombre: string;
   zona: string;
   gerencia: string;
+  esSupervisor?: boolean;
+  totalSupervisados?: number;
+};
+
+type EjecutivoDisponible = {
+  id: string;
+  nombre: string;
+  zona: string;
+  gerencia: string;
+  propio: boolean;
 };
 
 type PedidoAgrupado = {
@@ -242,6 +252,10 @@ export default function SeguimientoPedidosPage() {
   const [lineas, setLineas] = useState<LineaSeguimiento[]>([]);
   const [usuario, setUsuario] = useState<Usuario | null>(null);
 
+  const [ejecutivosDisponibles, setEjecutivosDisponibles] = useState<EjecutivoDisponible[]>([]);
+  const [ejecutivoFiltro, setEjecutivoFiltro] = useState("TODOS");
+  const solicitud = useRef<AbortController | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [actualizando, setActualizando] = useState(false);
   const [error, setError] = useState("");
@@ -258,7 +272,10 @@ export default function SeguimientoPedidosPage() {
      CARGAR API
      ============================================================ */
 
-  async function cargarSeguimiento(manual = false) {
+  const cargarSeguimiento = useCallback(async (manual = false, filtro = "TODOS") => {
+    solicitud.current?.abort();
+    const controller = new AbortController();
+    solicitud.current = controller;
     try {
       if (manual) {
         setActualizando(true);
@@ -269,9 +286,10 @@ export default function SeguimientoPedidosPage() {
       setError("");
 
       const res = await fetch(
-        `/api/seguimiento-pedidos?_=${Date.now()}`,
+        `/api/seguimiento-pedidos?ejecutivo=${encodeURIComponent(filtro)}&_=${Date.now()}`,
         {
           cache: "no-store",
+          signal: controller.signal,
         }
       );
 
@@ -296,13 +314,17 @@ export default function SeguimientoPedidosPage() {
         );
       }
 
+      if (controller.signal.aborted) return;
       setUsuario(json.usuario || null);
+      setEjecutivosDisponibles(Array.isArray(json.ejecutivosDisponibles) ? json.ejecutivosDisponibles : []);
       setLineas(
         Array.isArray(json.data)
           ? json.data
           : []
       );
     } catch (err: any) {
+      if (controller.signal.aborted) return;
+      setLineas([]);
       console.error(
         "Error cargando seguimiento:",
         err
@@ -313,14 +335,24 @@ export default function SeguimientoPedidosPage() {
           "No se pudo cargar el seguimiento."
       );
     } finally {
-      setLoading(false);
-      setActualizando(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setActualizando(false);
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
     cargarSeguimiento();
-  }, []);
+    return () => solicitud.current?.abort();
+  }, [cargarSeguimiento]);
+
+  function cambiarEjecutivo(filtro: string) {
+    setEjecutivoFiltro(filtro);
+    setLineas([]);
+    setAbiertos(new Set());
+    void cargarSeguimiento(true, filtro);
+  }
 
   /* ============================================================
      AGRUPAR POR PEDIDO
@@ -332,7 +364,7 @@ export default function SeguimientoPedidosPage() {
 
     for (const linea of lineas) {
       const numeroPedido =
-        Number(linea.numero_pedido);
+        Number(linea.pedido_docentry);
 
       if (!mapa.has(numeroPedido)) {
         mapa.set(numeroPedido, []);
@@ -344,7 +376,7 @@ export default function SeguimientoPedidosPage() {
     const resultado: PedidoAgrupado[] = [];
 
     for (const [
-      numeroPedido,
+      pedidoDocEntry,
       detalle,
     ] of mapa.entries()) {
       if (!detalle.length) continue;
@@ -376,10 +408,9 @@ export default function SeguimientoPedidosPage() {
       );
 
       resultado.push({
-        numeroPedido,
+        numeroPedido: primera.numero_pedido,
 
-        pedidoDocEntry:
-          primera.pedido_docentry,
+        pedidoDocEntry,
 
         fecha:
           primera.fecha || "",
@@ -547,6 +578,7 @@ export default function SeguimientoPedidosPage() {
           ${pedido.oc}
           ${pedido.nroOt}
           ${pedido.transporte}
+          ${pedido.empleadoVentas}
           ${detalleProductos}
         `
           .toLowerCase()
@@ -826,6 +858,33 @@ export default function SeguimientoPedidosPage() {
           }}
         />
 
+        {usuario?.esSupervisor && (
+          <select
+            aria-label="Filtrar por ejecutivo"
+            value={ejecutivoFiltro}
+            onChange={(e) => cambiarEjecutivo(e.target.value)}
+            disabled={actualizando}
+            style={{
+              minWidth: 220,
+              maxWidth: "100%",
+              height: 44,
+              padding: "0 12px",
+              border: "1px solid #cbd5e1",
+              borderRadius: 8,
+              background: "white",
+              fontSize: 14,
+            }}
+          >
+            <option value="TODOS">Todos mis ejecutivos</option>
+            <option value="PROPIOS">Mis pedidos</option>
+            {ejecutivosDisponibles.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.nombre}{e.gerencia ? ` · ${e.gerencia}` : ""}
+              </option>
+            ))}
+          </select>
+        )}
+
         <select
           value={estadoFiltro}
           onChange={(e) =>
@@ -905,7 +964,7 @@ export default function SeguimientoPedidosPage() {
 
         <button
           onClick={() =>
-            cargarSeguimiento(true)
+            cargarSeguimiento(true, ejecutivoFiltro)
           }
           disabled={actualizando}
           style={{
@@ -980,7 +1039,7 @@ export default function SeguimientoPedidosPage() {
           (pedido) => {
             const abierto =
               abiertos.has(
-                pedido.numeroPedido
+                pedido.pedidoDocEntry
               );
 
             return (
@@ -1009,7 +1068,7 @@ export default function SeguimientoPedidosPage() {
                 <button
                   onClick={() =>
                     togglePedido(
-                      pedido.numeroPedido
+                      pedido.pedidoDocEntry
                     )
                   }
                   style={{
@@ -1139,6 +1198,11 @@ export default function SeguimientoPedidosPage() {
                           ? ` · OC ${pedido.oc}`
                           : ""}
                       </div>
+                      {usuario?.esSupervisor && (
+                        <div style={{ fontSize: 12, color: "#475569", marginTop: 5 }}>
+                          Ejecutivo: {pedido.empleadoVentas || "-"}
+                        </div>
+                      )}
                     </div>
 
                     {/* ESTADO */}
@@ -1722,7 +1786,7 @@ export default function SeguimientoPedidosPage() {
           }
         )}
 
-        {!pedidosFiltrados.length && (
+        {!pedidosFiltrados.length && !actualizando && !error && (
           <div
             style={{
               background: "white",
