@@ -21,18 +21,6 @@ const EQUIVALENCIAS_SAP: Record<
   },
 };
 
-// ============================================================
-// EQUIVALENCIAS DE SUPERVISORES
-// ============================================================
-
-const EQUIVALENCIAS_SUPERVISORES: Record<string, string> = {
-  ADAMM: "ALBERTO DAMM",
-  NNORAMBUENA: "NELSON NORAMBUENA",
-  PROCO: "PATRICIO ROCO",
-  CBORQUEZ: "CLAUDIA BORQUEZ",
-  CAVENDANO: "CARLOS AVENDANO",
-};
-
 type Ejecutivo = {
   id: string;
   nombre: string | null;
@@ -44,25 +32,10 @@ type Ejecutivo = {
   activo: boolean;
 };
 
-function normalizar(value: unknown): string {
-  return String(value ?? "")
-    .trim()
-    .toUpperCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ");
-}
-
 function normalizarEmail(value: unknown): string {
   return String(value ?? "")
     .trim()
     .toLowerCase();
-}
-
-function normalizarSupervisor(value: unknown): string {
-  const nombre = normalizar(value);
-
-  return EQUIVALENCIAS_SUPERVISORES[nombre] || nombre;
 }
 
 function unicos(values: string[]): string[] {
@@ -137,171 +110,35 @@ export async function GET(req: Request) {
       );
     }
 
-    // ==========================================================
-    // 2. OBTENER EJECUTIVOS ACTIVOS
-    // ==========================================================
-
-    const todosEjecutivos: Ejecutivo[] = [];
-
-    let desdeEjecutivos = 0;
-
-    while (true) {
-      const {
-        data,
-        error: ejecutivoError,
-      } = await supabase
-        .from("ejecutivos")
-        .select(`
-          id,
-          nombre,
-          email,
-          zona,
-          gerencia,
-          supervisor,
-          cargo,
-          activo
-        `)
-        .eq("activo", true)
-        .order("nombre", {
-          ascending: true,
-        })
-        .order("id", {
-          ascending: true,
-        })
-        .range(
-          desdeEjecutivos,
-          desdeEjecutivos + PAGE_SIZE - 1
-        );
-
-      if (ejecutivoError) {
-        console.error(
-          "Error buscando ejecutivos:",
-          ejecutivoError
-        );
-
-        return NextResponse.json(
-          {
-            ok: false,
-            error:
-              "No se pudo identificar al ejecutivo",
-          },
-          { status: 500 }
-        );
+    // 2. Autorización centralizada en Supabase (misma función que RLS).
+    const registrosAutorizados: Ejecutivo[] = [];
+    for (let desde = 0; ; desde += PAGE_SIZE) {
+      const { data, error } = await supabase
+        .rpc("seguimiento_ejecutivos_autorizados")
+        .order("nombre", { ascending: true })
+        .order("id", { ascending: true })
+        .range(desde, desde + PAGE_SIZE - 1);
+      if (error) {
+        console.error("Error consultando permisos:", error);
+        return NextResponse.json({ ok: false, error: "No se pudieron consultar los permisos" }, { status: 500 });
       }
-
       const bloque = (data || []) as Ejecutivo[];
-
-      todosEjecutivos.push(...bloque);
-
-      if (bloque.length < PAGE_SIZE) {
-        break;
-      }
-
-      desdeEjecutivos += PAGE_SIZE;
+      registrosAutorizados.push(...bloque);
+      if (bloque.length < PAGE_SIZE) break;
+    }
+    if (!registrosAutorizados.length) {
+      return NextResponse.json({ ok: false, error: "No tienes acceso a Seguimiento de Pedidos" }, { status: 403 });
     }
 
-    // ==========================================================
-    // 3. IDENTIFICAR REGISTROS PROPIOS
-    // ==========================================================
-
-    const registrosPropios =
-      todosEjecutivos.filter(
-        (e) =>
-          normalizarEmail(e.email) === emailUsuario
-      );
-
-    if (registrosPropios.length === 0) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "El usuario no tiene registros activos en ejecutivos.",
-        },
-        { status: 404 }
-      );
-    }
-
-    const nombresEjecutivos = unicos(
-      registrosPropios.map((e) =>
-        String(e.nombre || "").trim()
-      )
-    );
-
-    if (nombresEjecutivos.length === 0) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "El ejecutivo no tiene nombre configurado.",
-        },
-        { status: 400 }
-      );
-    }
-
-    const nombrePrincipal =
-      nombresEjecutivos.find(
-        (nombre) =>
-          !nombre.toUpperCase().startsWith("HC ")
-      ) || nombresEjecutivos[0];
-
-    const zonas = unicos(
-      registrosPropios.map((e) =>
-        String(e.zona || "").trim()
-      )
-    );
-
-    const gerencias = unicos(
-      registrosPropios.map((e) =>
-        String(e.gerencia || "").trim()
-      )
-    );
-
-    const nombresSAPPropios = unicos(
-      registrosPropios.flatMap(obtenerNombresSAP)
-    );
-
-    // ==========================================================
-    // 4. IDENTIFICAR SUPERVISIÓN DIRECTA
-    // ==========================================================
-
-    const nombresSupervisor = new Set(
-      nombresEjecutivos
-        .map(normalizarSupervisor)
-        .filter(Boolean)
-    );
-
-    const idsPropios = new Set(
-      registrosPropios.map((e) => e.id)
-    );
-
-    const ejecutivosSupervisados =
-      todosEjecutivos.filter((e) => {
-        // Evitar duplicar registros propios.
-        if (idsPropios.has(e.id)) {
-          return false;
-        }
-
-        const supervisor =
-          normalizarSupervisor(e.supervisor);
-
-        if (!supervisor) {
-          return false;
-        }
-
-        return nombresSupervisor.has(supervisor);
-      });
-
-    const esSupervisor =
-      ejecutivosSupervisados.length > 0;
-
-    // ==========================================================
-    // 5. CONSTRUIR LISTA DE EJECUTIVOS AUTORIZADOS
-    // ==========================================================
-
-    const registrosAutorizados = [
-      ...registrosPropios,
-      ...ejecutivosSupervisados,
-    ];
+    const registrosPropios = registrosAutorizados.filter(e => normalizarEmail(e.email) === emailUsuario);
+    const idsPropios = new Set(registrosPropios.map(e => e.id));
+    const ejecutivosSupervisados = registrosAutorizados.filter(e => !idsPropios.has(e.id));
+    const esSupervisor = ejecutivosSupervisados.length > 0;
+    const nombresEjecutivos = unicos(registrosPropios.map(e => String(e.nombre || "").trim()));
+    const nombrePrincipal = nombresEjecutivos.find(n => !n.toUpperCase().startsWith("HC ")) || nombresEjecutivos[0] || emailUsuario.split("@")[0].replace(/\./g, " ").toUpperCase();
+    const zonas = unicos(registrosPropios.map(e => String(e.zona || "").trim()));
+    const gerencias = unicos((registrosPropios.length ? registrosPropios : registrosAutorizados).map(e => String(e.gerencia || "").trim()));
+    const nombresSAPPropios = unicos(registrosPropios.flatMap(obtenerNombresSAP));
 
     const nombresSAP = unicos(
       registrosAutorizados.flatMap(
@@ -394,17 +231,6 @@ export async function GET(req: Request) {
       );
     }
 
-    if (nombresConsulta.length === 0) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "No existen vendedores autorizados para la consulta.",
-        },
-        { status: 403 }
-      );
-    }
-
     // ==========================================================
     // 8. COLUMNAS SEGUIMIENTO DE PEDIDOS
     // ==========================================================
@@ -459,7 +285,7 @@ export async function GET(req: Request) {
 
     let desde = 0;
 
-    while (true) {
+    while (nombresConsulta.length > 0) {
       let query = supabase
         .from("seguimiento_pedidos")
         .select(columnas)
