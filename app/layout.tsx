@@ -24,10 +24,6 @@ type MenuItem = {
   name: string;
   href?: string;
   icon: string;
-  children?: {
-    name: string;
-    href: string;
-  }[];
 };
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -37,7 +33,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const [usuarioMantenciones, setUsuarioMantenciones] = useState<string | null>(null);
-  const [servicioAbierto, setServicioAbierto] = useState(false);
   const usuarioId = session?.user?.id as string | undefined;
   const tieneMantenciones = !!usuarioId && usuarioMantenciones === usuarioId;
 
@@ -60,9 +55,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     return () => { vigente = false; };
   }, [usuarioId, pathname]);
 
-  useEffect(() => {
-    if (pathname.startsWith("/servicio-tecnico/")) setServicioAbierto(true);
-  }, [pathname]);
 
   // 🟢 Activa el modo offline apenas carga la app
   useOfflineSync();
@@ -128,18 +120,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         icon: "⏰",
       },
     
-      {
-        
-          name: "Logística",
-          icon: "🚚",
-          children: [
-            {
-              name: "Seguimiento de Pedidos",
-              href: "/ventas/seguimiento-pedidos",
-            },
-          ],
-        
-      },
+      { name: "Logística", href: "/logistica", icon: "🚚" },
       { name: "Inventario", href: "/inventario", icon: "📦" },
       { name: "Promociones", href: "/promociones", icon: "🎯" },
       { name: "KPI", href: "/kpi", icon: "📊" },
@@ -154,9 +135,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       baseMenu.splice(posicion + 1, 0, {
         name: "Servicio Técnico",
         icon: "🔧",
-        children: [
-          { name: "Mantenciones", href: "/servicio-tecnico/mantenciones" },
-        ],
+        href: "/servicio-tecnico",
       });
     }
 
@@ -196,6 +175,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   }
 
   function isActive(href: string) {
+    // Seguimiento conserva su ruta histórica, pero pertenece a Logística.
+    const seguimiento = pathname === "/ventas/seguimiento-pedidos" ||
+      pathname.startsWith("/ventas/seguimiento-pedidos/");
+    if (seguimiento) return href === "/logistica";
     return pathname === href || pathname.startsWith(href + "/");
   }
 
@@ -234,8 +217,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
           <nav className="flex-1 px-2 py-3 space-y-1">
   {menuItems.filter((item) => item.name !== "Servicio Técnico" || tieneMantenciones).map((item) => {
-    const childActive =
-      item.children?.some((child) => isActive(child.href)) ?? false;
 
     return (
       <div key={item.name}>
@@ -243,7 +224,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <Link
             href={item.href}
             className={`flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
-              isActive(item.href) || childActive
+              isActive(item.href)
                 ? "bg-blue-50 text-[#1f4ed8]"
                 : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
             }`}
@@ -261,40 +242,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </Link>
         )}
 
-        {item.name === "Servicio Técnico" && (
-          <button
-            type="button"
-            aria-expanded={servicioAbierto}
-            onClick={() => setServicioAbierto((prev) => !prev)}
-            className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
-              childActive
-                ? "bg-blue-50 text-[#1f4ed8]"
-                : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
-            }`}
-          >
-            <span>{item.icon}</span>
-            <span className="flex-1 text-left">{item.name}</span>
-            <span aria-hidden="true">{servicioAbierto ? "▾" : "▸"}</span>
-          </button>
-        )}
 
-        {item.children && (item.name !== "Servicio Técnico" || servicioAbierto) && (
-          <div className="ml-7 mt-1 space-y-1 border-l border-gray-200 pl-2">
-            {item.children.map((child) => (
-              <Link
-                key={child.href}
-                href={child.href}
-                className={`block rounded-md px-3 py-2 text-sm transition ${
-                  isActive(child.href)
-                    ? "bg-[#1f4ed8] text-white font-medium"
-                    : "text-gray-600 hover:bg-blue-50 hover:text-[#1f4ed8]"
-                }`}
-              >
-                {child.name}
-              </Link>
-            ))}
-          </div>
-        )}
       </div>
     );
   })}
@@ -354,8 +302,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
               <nav className="flex-1 px-2 py-3 space-y-1 overflow-y-auto">
   {menuItems.filter((item) => item.name !== "Servicio Técnico" || tieneMantenciones).map((item) => {
-    const childActive =
-      item.children?.some((child) => isActive(child.href)) ?? false;
 
     return (
       <div key={item.name}>
@@ -364,7 +310,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             href={item.href}
             onClick={() => setMobileOpen(false)}
             className={`flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
-              isActive(item.href) || childActive
+              isActive(item.href)
                 ? "bg-blue-50 text-[#1f4ed8]"
                 : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
             }`}
@@ -382,41 +328,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </Link>
         )}
 
-        {item.name === "Servicio Técnico" && (
-          <button
-            type="button"
-            aria-expanded={servicioAbierto}
-            onClick={() => setServicioAbierto((prev) => !prev)}
-            className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
-              childActive
-                ? "bg-blue-50 text-[#1f4ed8]"
-                : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
-            }`}
-          >
-            <span>{item.icon}</span>
-            <span className="flex-1 text-left">{item.name}</span>
-            <span aria-hidden="true">{servicioAbierto ? "▾" : "▸"}</span>
-          </button>
-        )}
 
-        {item.children && (item.name !== "Servicio Técnico" || servicioAbierto) && (
-          <div className="ml-7 mt-1 space-y-1 border-l border-gray-200 pl-2">
-            {item.children.map((child) => (
-              <Link
-                key={child.href}
-                href={child.href}
-                onClick={() => setMobileOpen(false)}
-                className={`block rounded-md px-3 py-2 text-sm transition ${
-                  isActive(child.href)
-                    ? "bg-[#1f4ed8] text-white font-medium"
-                    : "text-gray-600 hover:bg-blue-50 hover:text-[#1f4ed8]"
-                }`}
-              >
-                {child.name}
-              </Link>
-            ))}
-          </div>
-        )}
       </div>
     );
   })}
