@@ -36,6 +36,34 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  const [usuarioMantenciones, setUsuarioMantenciones] = useState<string | null>(null);
+  const [servicioAbierto, setServicioAbierto] = useState(false);
+  const usuarioId = session?.user?.id as string | undefined;
+  const tieneMantenciones = !!usuarioId && usuarioMantenciones === usuarioId;
+
+  useEffect(() => {
+    let vigente = true;
+    setUsuarioMantenciones(null);
+    if (usuarioId) {
+      const supabase = createClientComponentClient();
+      async function consultarAcceso() {
+        const { data, error } = await supabase
+          .from("servicio_mantenciones_accesos")
+          .select("id")
+          .eq("usuario_id", usuarioId!)
+          .eq("activo", true)
+          .maybeSingle();
+        if (vigente && !error && data) setUsuarioMantenciones(usuarioId!);
+      }
+      void consultarAcceso();
+    }
+    return () => { vigente = false; };
+  }, [usuarioId, pathname]);
+
+  useEffect(() => {
+    if (pathname.startsWith("/servicio-tecnico/")) setServicioAbierto(true);
+  }, [pathname]);
+
   // 🟢 Activa el modo offline apenas carga la app
   useOfflineSync();
 
@@ -121,6 +149,17 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       { name: "Herramientas", href: "/herramientas", icon: "🧰" },
     ];
 
+    if (tieneMantenciones) {
+      const posicion = baseMenu.findIndex((item) => item.href === "/inventario");
+      baseMenu.splice(posicion + 1, 0, {
+        name: "Servicio Técnico",
+        icon: "🔧",
+        children: [
+          { name: "Mantenciones", href: "/servicio-tecnico/mantenciones" },
+        ],
+      });
+    }
+
     if (
       perfil?.role === "gerencia" ||
       perfil?.department?.startsWith("gerencia_")
@@ -148,7 +187,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     
     setMenuItems(baseMenu);
     
-    }, [perfil, loggedEmail]);
+    }, [perfil, loggedEmail, tieneMantenciones]);
 
   async function handleLogout() {
     const supabase = createClientComponentClient();
@@ -194,7 +233,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </div>
 
           <nav className="flex-1 px-2 py-3 space-y-1">
-  {menuItems.map((item) => {
+  {menuItems.filter((item) => item.name !== "Servicio Técnico" || tieneMantenciones).map((item) => {
     const childActive =
       item.children?.some((child) => isActive(child.href)) ?? false;
 
@@ -222,7 +261,24 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </Link>
         )}
 
-        {item.children && (
+        {item.name === "Servicio Técnico" && (
+          <button
+            type="button"
+            aria-expanded={servicioAbierto}
+            onClick={() => setServicioAbierto((prev) => !prev)}
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
+              childActive
+                ? "bg-blue-50 text-[#1f4ed8]"
+                : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
+            }`}
+          >
+            <span>{item.icon}</span>
+            <span className="flex-1 text-left">{item.name}</span>
+            <span aria-hidden="true">{servicioAbierto ? "▾" : "▸"}</span>
+          </button>
+        )}
+
+        {item.children && (item.name !== "Servicio Técnico" || servicioAbierto) && (
           <div className="ml-7 mt-1 space-y-1 border-l border-gray-200 pl-2">
             {item.children.map((child) => (
               <Link
@@ -297,7 +353,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               </div>
 
               <nav className="flex-1 px-2 py-3 space-y-1 overflow-y-auto">
-  {menuItems.map((item) => {
+  {menuItems.filter((item) => item.name !== "Servicio Técnico" || tieneMantenciones).map((item) => {
     const childActive =
       item.children?.some((child) => isActive(child.href)) ?? false;
 
@@ -326,7 +382,24 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </Link>
         )}
 
-        {item.children && (
+        {item.name === "Servicio Técnico" && (
+          <button
+            type="button"
+            aria-expanded={servicioAbierto}
+            onClick={() => setServicioAbierto((prev) => !prev)}
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition ${
+              childActive
+                ? "bg-blue-50 text-[#1f4ed8]"
+                : "text-gray-700 hover:bg-blue-50 hover:text-[#1f4ed8]"
+            }`}
+          >
+            <span>{item.icon}</span>
+            <span className="flex-1 text-left">{item.name}</span>
+            <span aria-hidden="true">{servicioAbierto ? "▾" : "▸"}</span>
+          </button>
+        )}
+
+        {item.children && (item.name !== "Servicio Técnico" || servicioAbierto) && (
           <div className="ml-7 mt-1 space-y-1 border-l border-gray-200 pl-2">
             {item.children.map((child) => (
               <Link
@@ -375,7 +448,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         )}
 
         {/* ==== Contenido principal ==== */}
-        <main className="flex-1 p-6 mt-14 md:mt-0 overflow-y-auto">{children}</main>
+        <main className="flex-1 min-w-0 p-6 mt-14 md:mt-0 overflow-y-auto">{children}</main>
 
         {/* ==== Aviso flotante global ==== */}
         <AvisoFlotante />
