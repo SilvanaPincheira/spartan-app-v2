@@ -42,13 +42,28 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     if (usuarioId) {
       const supabase = createClientComponentClient();
       async function consultarAcceso() {
-        const { data, error } = await supabase
-          .from("servicio_mantenciones_accesos")
-          .select("id")
-          .eq("usuario_id", usuarioId!)
-          .eq("activo", true)
-          .maybeSingle();
-        if (vigente && !error && data) setUsuarioMantenciones(usuarioId!);
+        const [agenda, permiso] = await Promise.all([
+          supabase
+            .from("servicio_mantenciones_accesos")
+            .select("id")
+            .eq("usuario_id", usuarioId!)
+            .eq("activo", true)
+            .maybeSingle(),
+          supabase
+            .from("servicio_tecnico_permisos")
+            .select("tipo_acceso")
+            .eq("usuario_id", usuarioId!)
+            .eq("tipo_acceso", "GLOBAL")
+            .eq("activo", true)
+            .maybeSingle(),
+        ]);
+
+        const accesoIndividual = !agenda.error && !!agenda.data;
+        const accesoGlobal = !permiso.error && !!permiso.data;
+
+        if (vigente && (accesoIndividual || accesoGlobal)) {
+          setUsuarioMantenciones(usuarioId!);
+        }
       }
       void consultarAcceso();
     }
