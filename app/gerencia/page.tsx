@@ -460,6 +460,34 @@ export default function GerenciaPage() {
     },
 
     // ========================================================
+    // CONTROL MENSUAL DE COMODATOS
+    // ========================================================
+
+    {
+      title:
+        "Control Mensual de Comodatos",
+
+      value:
+        "Control y rentabilidad",
+
+      colorClass:
+        "text-blue-800",
+
+      description:
+        "Inversión, cumplimiento de compra, clientes críticos, recuperación y vencimiento de contratos",
+
+      icon: (
+        <FiBarChart2
+          className="text-teal-600"
+          size={28}
+        />
+      ),
+
+      link:
+        "/gerencia/control-comodatos",
+    },
+
+    // ========================================================
     // MÓDULOS EXISTENTES
     // ========================================================
 
