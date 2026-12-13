@@ -19,6 +19,7 @@ import { createClientComponentClient } from "@supabase/auth-helpers-nextjs";
 type EstadoControl = "CRITICO" | "ALERTA" | "CUMPLE" | "ACTIVO" | "SIN CLASIFICAR" | "RETIRADO" | "INACTIVO";
 
 type ControlRow = {
+  periodo?: string; // 'AAAA-MM' del cierre
   rut_key: string;
   rut: string;
   cliente: string | null;
@@ -28,6 +29,8 @@ type ControlRow = {
   inversion_costo: number | null;
   venta_prom_3m: number | null;
   venta_prom_12m: number | null;
+  primera_factura: string | null; // mes de la primera factura (AAAA-MM-01)
+  venta_prom_desde_1a_factura: number | null; // prom. últ. 12m; si tiene < 12 meses desde la 1ª factura, prom. desde la 1ª factura
   compromiso_mensual: number | null;
   cumplimiento: number | null;
   dias_sin_compra: number | null;
@@ -793,6 +796,8 @@ export default function ControlComodatosPage() {
         { header: "Falta entrada SAP", key: "faltaSap", width: 16 },
         { header: "Venta prom. 3m", key: "v3", width: 16 },
         { header: "Venta prom. 12m", key: "v12", width: 16 },
+        { header: "Primera factura (mes)", key: "pFac", width: 12 },
+        { header: "Venta prom. (12m o desde 1ª factura)", key: "vHist", width: 20 },
         { header: "Compromiso evaluación", key: "comp", width: 18 },
         { header: "Compromiso manual", key: "compMan", width: 18 },
         { header: "Compromiso vigente", key: "compVig", width: 18 },
@@ -833,6 +838,8 @@ export default function ControlComodatosPage() {
           faltaSap: gestion !== "ACTIVO" && num(r.inversion_neta) > 0 ? "SÍ" : "",
           v3: r.venta_prom_3m,
           v12: r.venta_prom_12m,
+          pFac: mesCL(r.primera_factura),
+          vHist: r.venta_prom_desde_1a_factura,
           comp: r.compromiso_mensual,
           compMan: man?.compromiso_mensual ?? null,
           compVig: vigente,
@@ -869,7 +876,7 @@ export default function ControlComodatosPage() {
       hoja.getRow(1).height = 32;
       hoja.getRow(1).alignment = { wrapText: true, vertical: "middle" };
       hoja.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: hoja.columns.length } };
-      ["inversion", "v3", "v12", "comp", "compMan", "compVig"].forEach(
+      ["inversion", "v3", "v12", "vHist", "comp", "compMan", "compVig"].forEach(
         (k) => (hoja.getColumn(k).numFmt = '"$"#,##0')
       );
       ["cump", "cumpVig"].forEach((k) => (hoja.getColumn(k).numFmt = "0%"));
@@ -1485,6 +1492,23 @@ function CumpleBadge({ ev }: { ev: Cumplimiento3m }) {
   );
 }
 
+// "2024-02-01" -> "02-2024"
+function mesCL(v: string | null | undefined): string {
+  if (!v) return "";
+  const m = /^(\d{4})-(\d{2})/.exec(v);
+  return m ? `${m[2]}-${m[1]}` : v;
+}
+
+// Meses desde la primera factura hasta el mes del cierre (incluye ambos)
+function mesesDesde(v: string | null | undefined, periodo?: string): number {
+  const m = v ? /^(\d{4})-(\d{2})/.exec(v) : null;
+  if (!m) return 0;
+  const p = periodo ? /^(\d{4})-(\d{2})/.exec(periodo) : null;
+  const hoy = new Date();
+  const cierre = p ? Number(p[1]) * 12 + Number(p[2]) - 1 : hoy.getFullYear() * 12 + hoy.getMonth() - 1;
+  return cierre - (Number(m[1]) * 12 + Number(m[2]) - 1) + 1;
+}
+
 function ContratoCompacto({ r }: { r: ControlRow }) {
   const dias = r.dias_a_vencimiento;
   const color =
@@ -1565,6 +1589,16 @@ function DetalleCliente({
         )}
 
         <Dato label="Venta prom. 12m">{money(r.venta_prom_12m)}</Dato>
+        <Dato label="Venta promedio (12m o desde 1ª factura)">
+          {money(r.venta_prom_desde_1a_factura)}
+          {r.primera_factura && (
+            <span className="text-zinc-500">
+              {mesesDesde(r.primera_factura, r.periodo) >= 12
+                ? " · últ. 12 meses"
+                : ` · desde ${mesCL(r.primera_factura)} (${mesesDesde(r.primera_factura, r.periodo)} meses)`}
+            </span>
+          )}
+        </Dato>
         <Dato label="Días sin compra">{r.dias_sin_compra === null ? "—" : number(r.dias_sin_compra)}</Dato>
         <Dato label="Meses seguidos crítico">
           {r.meses_seguidos_critico ? number(r.meses_seguidos_critico) : "—"}
