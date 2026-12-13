@@ -52,6 +52,11 @@ type ControlRow = {
   primera_guia: string | null;
   contrato_archivo: string | null;
   contrato_pdf: string | null;
+  // Marcas del cierre (Sistema/subir_supabase.py). undefined/null en cierres subidos antes de existir.
+  ultima_factura?: string | null; // última factura del cliente (null = nunca ha comprado)
+  nuevo?: boolean | null; // en instalación: su medición parte después del mes cerrado
+  ocioso?: boolean | null; // cuenta en "inversión ociosa" (sin compras 180+ días o nunca)
+  en_eval_vs_real?: boolean | null; // cuenta en "evaluación vs venta real"
 };
 
 type ContratoRow = {
@@ -133,19 +138,81 @@ type Pestana = "CRITICO" | "ALERTA" | "ACTIVO" | "CUMPLE" | "NOCUMPLE" | "PLAZO"
 
 const BUCKET_REPORTES = "reportes-comodatos";
 
-// Cumple el compromiso si la venta promedio 3m llega a este % del compromiso vigente
+// Cumple el compromiso si la venta promedio (últ. 12m, o desde la 1ª factura si tiene menos de 12 meses)
+// llega a este % del compromiso vigente
 // (mismo umbral que el maestro, hoja Léeme B8).
 const UMBRAL_CUMPLE = 0.8;
 
+// cumple = null cuando no se puede medir: sin compromiso (vigente = null) o sin dato de venta (ratio = null).
 type Cumplimiento3m = { vigente: number | null; ratio: number | null; cumple: boolean | null; manual: boolean };
+
+// Venta con que se mide el compromiso: prom. últ. 12m o, si tiene menos de 12 meses, desde la 1ª factura.
+// null = no hay dato (cierre antiguo o campo sin cargar). 0 solo si el cierre confirma que nunca ha comprado
+// (sin primera ni última factura), igual que el cierre mensual.
+function ventaReferencia(r: ControlRow): number | null {
+  const v = r.venta_prom_desde_1a_factura;
+  if (v !== null && v !== undefined && Number.isFinite(Number(v))) return Number(v);
+  if (v === null && r.primera_factura === null && r.ultima_factura === null) return 0;
+  return null;
+}
 
 // Compromiso vigente = el fijado a mano en SpartanOne o, si no hay, el de la evaluación.
 function evaluarCompromiso(r: ControlRow, manuales: Map<string, CompromisoManual>): Cumplimiento3m {
   const man = manuales.get(r.rut_key);
   const vigente = man?.compromiso_mensual ?? r.compromiso_mensual ?? null;
   if (!vigente || vigente <= 0) return { vigente: null, ratio: null, cumple: null, manual: !!man };
-  const ratio = num(r.venta_prom_3m) / vigente;
+  const venta = ventaReferencia(r);
+  if (venta === null) return { vigente, ratio: null, cumple: null, manual: !!man };
+  const ratio = venta / vigente;
   return { vigente, ratio, cumple: ratio >= UMBRAL_CUMPLE, manual: !!man };
+}
+
+// Indicadores de las tarjetas, con las mismas reglas del cierre mensual (Sistema/run.py e indicadores.py),
+// calculados sobre los clientes activos que dejan los filtros.
+type KpiFiltrado = {
+  criticos: number;
+  invCriticos: number;
+  alertas: number;
+  plazos: number;
+  pagados: number;
+  invCosto: number;
+  marcas: boolean; // el cierre trae las marcas de ociosa / evaluación (si no, esos dos no se pueden filtrar)
+  costoOcioso: number | null;
+  evalRatio: number | null;
+};
+
+function calcularKpis(lista: ControlRow[]): KpiFiltrado {
+  const marcas = lista.every(
+    (r) => typeof r.ocioso === "boolean" && typeof r.en_eval_vs_real === "boolean"
+  );
+  let criticos = 0, invCriticos = 0, alertas = 0, plazos = 0, pagados = 0, invCosto = 0;
+  let costoOcioso = 0, evalReal = 0, evalComp = 0;
+  lista.forEach((r) => {
+    if (r.estado_control === "CRITICO") {
+      criticos += 1;
+      invCriticos += num(r.inversion_neta);
+    }
+    if (r.estado_control === "ALERTA") alertas += 1;
+    if (enPlazo(r)) plazos += 1;
+    if (r.recuperacion !== null && r.recuperacion !== undefined && Number(r.recuperacion) >= 1) pagados += 1;
+    invCosto += num(r.inversion_costo);
+    if (r.ocioso) costoOcioso += num(r.inversion_costo);
+    if (r.en_eval_vs_real) {
+      evalReal += num(r.venta_prom_3m);
+      evalComp += num(r.compromiso_mensual);
+    }
+  });
+  return {
+    criticos,
+    invCriticos,
+    alertas,
+    plazos,
+    pagados,
+    invCosto,
+    marcas,
+    costoOcioso: marcas ? costoOcioso : null,
+    evalRatio: marcas && evalComp > 0 ? evalReal / evalComp : null,
+  };
 }
 
 // En el cierre, CUMPLE y ACTIVO significan lo mismo en actividad: compró en el mes y no es crítico.
@@ -174,7 +241,13 @@ function num(value: unknown) {
   return Number.isFinite(n) ? n : 0;
 }
 
+// null / vacío = sin dato ("—"), no $0
+function sinDato(value: unknown) {
+  return value === null || value === undefined || value === "" || !Number.isFinite(Number(value));
+}
+
 function money(value: unknown) {
+  if (sinDato(value)) return "—";
   return num(value).toLocaleString("es-CL", {
     style: "currency",
     currency: "CLP",
@@ -183,6 +256,7 @@ function money(value: unknown) {
 }
 
 function number(value: unknown) {
+  if (sinDato(value)) return "—";
   return num(value).toLocaleString("es-CL", { maximumFractionDigits: 0 });
 }
 
@@ -316,6 +390,8 @@ export default function ControlComodatosPage() {
   const [divisionFiltro, setDivisionFiltro] = useState("TODAS");
   const [divisionPorRut, setDivisionPorRut] = useState<Map<string, string>>(new Map());
   const [exportando, setExportando] = useState(false);
+  const [filasAnt, setFilasAnt] = useState<{ periodo: string; filas: ControlRow[] } | null>(null);
+  const [recarga, setRecarga] = useState(0); // botón Actualizar: vuelve a leer también los clientes del cierre
 
   // ==========================================================
   // ACCESO + HISTORIAL DE CIERRES
@@ -450,32 +526,51 @@ export default function ControlComodatosPage() {
   // CLIENTES DEL CIERRE SELECCIONADO
   // ==========================================================
 
+  // Cierre anterior al seleccionado (para las variaciones con los mismos filtros)
+  const periodoAnterior = useMemo(() => {
+    const i = historial.findIndex((k) => k.periodo === periodo);
+    return i > 0 ? historial[i - 1].periodo : "";
+  }, [historial, periodo]);
+
   useEffect(() => {
     if (!periodo || !autorizado) return;
     let cancelado = false;
 
+    const leer = async (per: string) => {
+      const { data, error: e } = await supabase
+        .from("comodatos_control")
+        .select("*")
+        .eq("periodo", per)
+        .order("inversion_neta", { ascending: false })
+        .range(0, 9999);
+      if (e) throw e;
+      return (data || []) as ControlRow[];
+    };
+
     (async () => {
       try {
         setCargandoMes(true);
-        const { data, error: e } = await supabase
-          .from("comodatos_control")
-          .select("*")
-          .eq("periodo", periodo)
-          .order("inversion_neta", { ascending: false })
-          .range(0, 9999);
-        if (e) throw e;
-        if (!cancelado) setFilas((data || []) as ControlRow[]);
+        const actual = await leer(periodo);
+        if (!cancelado) setFilas(actual);
       } catch (err: any) {
         if (!cancelado) setError(err?.message || "No fue posible cargar los clientes del cierre.");
       } finally {
         if (!cancelado) setCargandoMes(false);
+      }
+      // Cierre anterior: si no se puede leer, simplemente no se muestran variaciones
+      try {
+        const ant = periodoAnterior ? await leer(periodoAnterior) : [];
+        if (!cancelado) setFilasAnt(periodoAnterior ? { periodo: periodoAnterior, filas: ant } : null);
+      } catch (err) {
+        console.warn("Cierre anterior no disponible:", err);
+        if (!cancelado) setFilasAnt(null);
       }
     })();
 
     return () => {
       cancelado = true;
     };
-  }, [supabase, periodo, autorizado]);
+  }, [supabase, periodo, periodoAnterior, autorizado, recarga]);
 
   // ==========================================================
   // DERIVADOS
@@ -485,11 +580,6 @@ export default function ControlComodatosPage() {
     () => historial.find((k) => k.periodo === periodo) || null,
     [historial, periodo]
   );
-
-  const kpiAnterior = useMemo(() => {
-    const i = historial.findIndex((k) => k.periodo === periodo);
-    return i > 0 ? historial[i - 1] : null;
-  }, [historial, periodo]);
 
   const divisionDe = useCallback(
     (r: ControlRow) => divisionPorRut.get(String(r.rut_key || "").toUpperCase()) || "Sin División",
@@ -515,21 +605,29 @@ export default function ControlComodatosPage() {
   );
 
 
-  // Ejecutivo + búsqueda (base para pestañas y resumen)
-  const alcance = useMemo(() => {
-    const q = normalize(busqueda);
-    return filas.filter((r) => {
-      if (divisionFiltro !== "TODAS" && divisionDe(r) !== divisionFiltro) return false;
-      if (ejecutivoFiltro !== "TODOS" && ejecutivoLimpio(r.ejecutivo) !== ejecutivoFiltro) {
-        return false;
-      }
-      if (!q) return true;
-      return [r.cliente, r.rut, r.rut_key, r.ejecutivo, r.motivo]
-        .join(" ")
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [filas, busqueda, ejecutivoFiltro, divisionFiltro, divisionDe]);
+  // División + ejecutivo + búsqueda (cliente, RUT, ejecutivo o motivo). Mismo filtro para el cierre y su anterior.
+  const filtrar = useCallback(
+    (lista: ControlRow[]) => {
+      const q = normalize(busqueda);
+      return lista.filter((r) => {
+        if (divisionFiltro !== "TODAS" && divisionDe(r) !== divisionFiltro) return false;
+        if (ejecutivoFiltro !== "TODOS" && ejecutivoLimpio(r.ejecutivo) !== ejecutivoFiltro) {
+          return false;
+        }
+        if (!q) return true;
+        return [r.cliente, r.rut, r.rut_key, r.ejecutivo, r.motivo]
+          .join(" ")
+          .toLowerCase()
+          .includes(q);
+      });
+    },
+    [busqueda, ejecutivoFiltro, divisionFiltro, divisionDe]
+  );
+
+  const hayFiltros = busqueda.trim() !== "" || ejecutivoFiltro !== "TODOS" || divisionFiltro !== "TODAS";
+
+  // Base para pestañas, resumen y tarjetas
+  const alcance = useMemo(() => filtrar(filas), [filas, filtrar]);
 
   // Estado efectivo: lo marcado en SpartanOne manda sobre el cierre
   const estadoDe = useCallback(
@@ -545,6 +643,15 @@ export default function ControlComodatosPage() {
   );
 
   const alcanceActivo = useMemo(() => alcance.filter((r) => !esMarcado(r)), [alcance, esMarcado]);
+
+  // Tarjetas: clientes activos filtrados del cierre seleccionado y, con los mismos filtros, del anterior
+  const kpiFiltrado = useMemo(() => calcularKpis(alcanceActivo), [alcanceActivo]);
+  const kpiFiltradoAnt = useMemo(() => {
+    if (!filasAnt || filasAnt.periodo !== periodoAnterior || filasAnt.filas.length === 0) return null;
+    return calcularKpis(filtrar(filasAnt.filas).filter((r) => !esMarcado(r)));
+  }, [filasAnt, periodoAnterior, filtrar, esMarcado]);
+  const delta = (k: "criticos" | "alertas" | "plazos") =>
+    kpiFiltradoAnt ? kpiFiltrado[k] - kpiFiltradoAnt[k] : null;
 
   const conteos = useMemo(
     () => ({
@@ -825,6 +932,7 @@ export default function ControlComodatosPage() {
         const man = manuales.get(r.rut_key);
         const gestion = est?.estado ?? (r.estado_control === "RETIRADO" || r.estado_control === "INACTIVO" ? r.estado_control : "ACTIVO");
         const vigente = man?.compromiso_mensual ?? r.compromiso_mensual ?? null;
+        const ev = evaluarCompromiso(r, manuales);
         hoja.addRow({
           control: controlTexto(r.estado_control),
           gestion: gestion === "ACTIVO" ? "Activo" : controlTexto(gestion),
@@ -844,11 +952,9 @@ export default function ControlComodatosPage() {
           compMan: man?.compromiso_mensual ?? null,
           compVig: vigente,
           cump: r.cumplimiento,
-          cumpVig: vigente ? num(r.venta_prom_3m) / vigente : null,
-          cumpleComp: (() => {
-            const ev = evaluarCompromiso(r, manuales);
-            return ev.cumple === null ? "Sin compromiso" : ev.cumple ? "Cumple" : "No cumple";
-          })(),
+          cumpVig: ev.ratio,
+          cumpleComp:
+            ev.vigente === null ? "Sin compromiso" : ev.cumple === null ? "Sin dato de venta" : ev.cumple ? "Cumple" : "No cumple",
           notaMan: man?.nota ?? "",
           editor: [
             man?.editado_por ? `Compromiso: ${man.editado_por} ${dateCL(man.editado_en)}` : "",
@@ -983,8 +1089,14 @@ export default function ControlComodatosPage() {
             >
               Reporte del cierre
             </BotonSecundario>
-            <BotonSecundario onClick={cargarInicio} disabled={loading}>
-              {loading ? "Actualizando..." : "Actualizar"}
+            <BotonSecundario
+              onClick={() => {
+                setRecarga((n) => n + 1); // vuelve a leer los clientes del cierre seleccionado
+                cargarInicio();
+              }}
+              disabled={loading || cargandoMes}
+            >
+              {loading || cargandoMes ? "Actualizando..." : "Actualizar"}
             </BotonSecundario>
           </div>
         </div>
@@ -1018,35 +1130,51 @@ export default function ControlComodatosPage() {
               />
               <KpiCard
                 label="Clientes críticos"
-                value={number(kpiMes.criticos)}
-                detail={`${money(kpiMes.inversion_criticos)} invertidos`}
-                delta={kpiAnterior ? num(kpiMes.criticos) - num(kpiAnterior.criticos) : null}
+                value={number(kpiFiltrado.criticos)}
+                detail={`${money(kpiFiltrado.invCriticos)} invertidos`}
+                delta={delta("criticos")}
                 tone="red"
               />
               <KpiCard
                 label="En alerta"
-                value={number(kpiMes.alertas)}
+                value={number(kpiFiltrado.alertas)}
                 detail="Sin compras en el mes cerrado"
-                delta={kpiAnterior ? num(kpiMes.alertas) - num(kpiAnterior.alertas) : null}
+                delta={delta("alertas")}
                 tone="amber"
               />
               <KpiCard
                 label="Plazos vencidos o ≤ 90 días"
-                value={number(kpiMes.vencimientos)}
+                value={number(kpiFiltrado.plazos)}
                 detail="Definir renovación o retiro"
-                delta={kpiAnterior ? num(kpiMes.vencimientos) - num(kpiAnterior.vencimientos) : null}
+                delta={delta("plazos")}
                 tone="violet"
               />
               <KpiCard
                 label="Inversión ociosa a costo"
-                value={money(kpiMes.costo_ocioso)}
-                detail={`de ${money(kpiMes.inversion_costo)} invertidos a costo`}
+                value={
+                  kpiFiltrado.marcas
+                    ? money(kpiFiltrado.costoOcioso)
+                    : hayFiltros
+                    ? "—"
+                    : money(kpiMes.costo_ocioso)
+                }
+                detail={
+                  kpiFiltrado.marcas || !hayFiltros
+                    ? `de ${money(kpiFiltrado.invCosto)} invertidos a costo`
+                    : "Este cierre no trae el detalle por cliente: vuelve a subirlo para filtrar"
+                }
                 tone="cyan"
               />
               <KpiCard
                 label="Evaluación vs venta real"
-                value={pct(kpiMes.evaluacion_vs_real, 1)}
-                detail={`${number(kpiMes.pagados)} comodatos ya recuperaron su costo`}
+                value={
+                  kpiFiltrado.marcas
+                    ? pct(kpiFiltrado.evalRatio, 1)
+                    : hayFiltros
+                    ? "—"
+                    : pct(kpiMes.evaluacion_vs_real, 1)
+                }
+                detail={`${number(kpiFiltrado.pagados)} comodatos ya recuperaron su costo`}
                 tone="indigo"
               />
             </section>
@@ -1343,7 +1471,8 @@ export default function ControlComodatosPage() {
               <strong className="font-semibold text-zinc-700">Activo:</strong> compró en el mes y no es
               crítico.{" "}
               <strong className="font-semibold text-zinc-700">Cumple / No cumple:</strong> se mide
-              aparte, al lado del %: la venta promedio 3m llega (o no) al 80% del compromiso vigente
+              aparte, al lado del %: la venta promedio (últ. 12m, o desde la 1ª factura si tiene menos
+              de 12 meses) llega (o no) al 80% del compromiso vigente
               (el manual o, si no hay, el de la evaluación). Sin compromiso no se mide. Las cifras
               vienen del cierre mensual y se evalúan por RUT empresa. La división es la del ejecutivo
               asignado en SAP.
@@ -1384,6 +1513,7 @@ function TablaClientes({
         <col />
         <col className="w-[130px]" />
         <col className="w-[120px]" />
+        <col className="w-[130px]" />
         <col className="w-[150px]" />
         <col className="w-[140px]" />
         <col className="w-[190px]" />
@@ -1395,6 +1525,12 @@ function TablaClientes({
           <th className="px-2 py-3">Cliente · ejecutivo</th>
           <th className="px-2 py-3 text-right">Inversión neta</th>
           <th className="px-2 py-3 text-right">Venta prom. 3m</th>
+          <th
+            className="px-2 py-3 text-right"
+            title="Promedio de los últimos 12 meses; si el cliente tiene menos de 12 meses, desde su primera factura. Con este valor se mide el cumplimiento."
+          >
+            Venta prom. 12m / 1ª fact.
+          </th>
           <th className="px-2 py-3 text-right">Compromiso</th>
           <th className="px-2 py-3">Cumplimiento</th>
           <th className="px-2 py-3">Contrato / plazo</th>
@@ -1404,8 +1540,7 @@ function TablaClientes({
         {filas.map((r) => {
           const open = abierto === r.rut_key;
           const man = compromisos.manuales.get(r.rut_key);
-          const prov =
-            man && man.compromiso_mensual > 0 ? num(r.venta_prom_3m) / man.compromiso_mensual : null;
+          const ev = evaluarCompromiso(r, compromisos.manuales); // %, etiqueta y color salen de aquí
           return (
             <Fragment key={r.rut_key}>
               <tr
@@ -1434,12 +1569,20 @@ function TablaClientes({
                   {money(r.inversion_neta)}
                 </td>
                 <td className="whitespace-nowrap px-2 py-3 text-right tabular-nums">{money(r.venta_prom_3m)}</td>
+                <td className="whitespace-nowrap px-2 py-3 text-right tabular-nums">
+                  {money(ventaReferencia(r))}
+                  {r.primera_factura && mesesDesde(r.primera_factura, r.periodo) < 12 && (
+                    <div className="text-[11px] text-zinc-400">
+                      desde {mesCL(r.primera_factura)}
+                    </div>
+                  )}
+                </td>
                 <td className="px-2 py-3 text-right" onClick={parar}>
                   <CompromisoCelda r={r} acciones={compromisos} />
                 </td>
                 <td className="px-2 py-3">
-                  <Cumplimiento valor={man ? prov : r.cumplimiento ?? evaluarCompromiso(r, compromisos.manuales).ratio} />
-                  <CumpleBadge ev={evaluarCompromiso(r, compromisos.manuales)} />
+                  <Cumplimiento ev={ev} />
+                  <CumpleBadge ev={ev} />
                 </td>
                 <td className="px-2 py-3">
                   <ContratoCompacto r={r} />
@@ -1448,7 +1591,7 @@ function TablaClientes({
               {open && (
                 <tr className="bg-blue-50/40">
                   <td />
-                  <td colSpan={7} className="px-2 pb-4">
+                  <td colSpan={8} className="px-2 pb-4">
                     <DetalleCliente r={r} pestana={pestana} onAbrir={onAbrir} compromiso={man} estado={estados.estados.get(r.rut_key)} />
                   </td>
                 </tr>
@@ -1458,7 +1601,7 @@ function TablaClientes({
         })}
         {filas.length === 0 && (
           <tr>
-            <td colSpan={8} className="px-6 py-12 text-center text-sm text-zinc-500">
+            <td colSpan={9} className="px-6 py-12 text-center text-sm text-zinc-500">
               No hay clientes para los filtros seleccionados.
             </td>
           </tr>
@@ -1468,16 +1611,29 @@ function TablaClientes({
   );
 }
 
+// Color común de la barra y la etiqueta: verde = cumple (≥ 80%); no cumple: ámbar entre 50% y 80%,
+// rojo bajo 50% (umbral de crítico del cierre).
+function colorCumplimiento(ev: Cumplimiento3m) {
+  if (ev.cumple === null || ev.ratio === null) return null;
+  return ev.cumple ? "verde" : ev.ratio >= 0.5 ? "ambar" : "rojo";
+}
+
 function CumpleBadge({ ev }: { ev: Cumplimiento3m }) {
-  if (ev.cumple === null) {
+  if (ev.vigente === null) {
     return <div className="mt-1 text-[11px] text-zinc-400">Sin compromiso</div>;
   }
+  if (ev.cumple === null) {
+    return <div className="mt-1 text-[11px] text-zinc-400">Sin dato de venta</div>;
+  }
+  const color = colorCumplimiento(ev);
   return (
     <div className="mt-1 flex items-center gap-1.5">
       <span
         className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-          ev.cumple
+          color === "verde"
             ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+            : color === "ambar"
+            ? "border-amber-200 bg-amber-50 text-amber-700"
             : "border-red-200 bg-red-50 text-red-700"
         }`}
       >
@@ -1922,10 +2078,11 @@ function BotonSecundario({
   );
 }
 
-function Cumplimiento({ valor }: { valor: number | null }) {
-  if (valor === null || valor === undefined) return <span className="text-zinc-400">—</span>;
-  const v = Math.max(0, Number(valor));
-  const color = v >= 1 ? "bg-emerald-500" : v >= 0.5 ? "bg-amber-500" : "bg-red-500";
+function Cumplimiento({ ev }: { ev: Cumplimiento3m }) {
+  if (ev.ratio === null || ev.ratio === undefined) return <span className="text-zinc-400">—</span>;
+  const v = Math.max(0, Number(ev.ratio));
+  const tono = colorCumplimiento(ev);
+  const color = tono === "verde" ? "bg-emerald-500" : tono === "ambar" ? "bg-amber-500" : "bg-red-500";
   return (
     <div className="inline-flex items-center gap-2">
       <div className="h-1.5 w-14 overflow-hidden rounded-full bg-zinc-100">
