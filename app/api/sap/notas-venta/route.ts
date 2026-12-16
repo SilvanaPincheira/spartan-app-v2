@@ -120,14 +120,12 @@ export async function GET(req: Request) {
     const headers =
       parsed.meta.fields.map(normalize);
 
-    // Validar columnas de Cobranzas.
+    // IntegrarSAP es obligatorio para el integrador.
+    // EstadoCobranza es solamente informativo.
 
-    if (
-      !headers.includes("integrarsap") ||
-      !headers.includes("estadocobranza")
-    ) {
+    if (!headers.includes("integrarsap")) {
       throw new Error(
-        "No se encontraron las columnas IntegrarSAP y EstadoCobranza"
+        "No se encontró la columna IntegrarSAP"
       );
     }
 
@@ -149,6 +147,10 @@ export async function GET(req: Request) {
     // ==========================================
     // 3. RANGO DE FECHAS
     // ==========================================
+    //
+    // SI: conserva el rango habitual.
+    // NO: sin límite de antigüedad.
+    // ==========================================
 
     const hoy = new Date();
 
@@ -160,11 +162,6 @@ export async function GET(req: Request) {
 
     // ==========================================
     // 4. AGRUPAR NOTAS DE VENTA COMPLETAS
-    // ==========================================
-    //
-    // Primero agrupamos todas las líneas.
-    // Después aplicamos el filtro de Cobranzas.
-    // Así evitamos integrar parcialmente una NV.
     // ==========================================
 
     const agrupadas: Record<string, any> =
@@ -226,15 +223,15 @@ export async function GET(req: Request) {
 
           estadoIntegracion: "PENDIENTE",
 
-          // NUEVOS CAMPOS DE COBRANZAS
+          // Campos de Cobranzas.
 
           integrarSAP,
 
           estadoCobranza,
 
-          // Control interno de todas las líneas.
+          // Control interno de consistencia.
 
-          _integracionPermitida: true,
+          _datosConsistentes: true,
 
           lineas: [],
         };
@@ -243,21 +240,30 @@ export async function GET(req: Request) {
       const nv = agrupadas[claveNV];
 
       // ========================================
-      // 5. VALIDAR COBRANZAS POR CADA LÍNEA
+      // 5. VALIDAR CONSISTENCIA DE LA NV
+      // ========================================
+      //
+      // SI y NO son valores válidos.
+      //
+      // El endpoint no decide si la NV
+      // se integra a SAP.
+      //
+      // Solo verifica que todas las líneas
+      // tengan el mismo valor de IntegrarSAP.
+      //
+      // EstadoCobranza es informativo.
       // ========================================
 
-      const estadoPermitido =
-        estadoCobranza === "LIBRE" ||
-        estadoCobranza === "AUTORIZADA";
+      const valorIntegracionValido =
+        integrarSAP === "SI" ||
+        integrarSAP === "NO";
 
       if (
-        integrarSAP !== "SI" ||
-        !estadoPermitido ||
+        !valorIntegracionValido ||
         integrarSAP !== nv.integrarSAP ||
-        estadoCobranza !== nv.estadoCobranza ||
         String(r.fecha ?? "") !== nv.fecha
       ) {
-        nv._integracionPermitida = false;
+        nv._datosConsistentes = false;
       }
 
       // ========================================
@@ -289,17 +295,35 @@ export async function GET(req: Request) {
     }
 
     // ==========================================
-    // 7. FILTRAR NOTAS DE VENTA
+    // 7. SELECCIONAR NOTAS DE VENTA
+    // ==========================================
+    //
+    // NO: todas las NV sin límite de antigüedad.
+    //
+    // SI: conserva el rango habitual de fechas.
+    //
+    // El integrador externo determina el destino
+    // de cada nota mediante integrarSAP.
     // ==========================================
 
     const data = Object.values(agrupadas)
       .filter((nv) => {
-        // Bloquear NV retenidas, rechazadas,
-        // vacías o inconsistentes.
 
-        if (!nv._integracionPermitida) {
+        // Excluir notas con datos inconsistentes.
+
+        if (!nv._datosConsistentes) {
           return false;
         }
+
+        // Entregar todas las NV con NO,
+        // independientemente de su antigüedad.
+
+        if (nv.integrarSAP === "NO") {
+          return true;
+        }
+
+        // Las NV con SI mantienen
+        // el rango habitual de fechas.
 
         const fecha = parseFechaChile(nv.fecha);
 
@@ -307,25 +331,14 @@ export async function GET(req: Request) {
           return false;
         }
 
-        // Recuperar NV autorizadas por Cobranzas,
-        // aunque su emisión sea anterior a 3 días.
-
-        if (
-          nv.estadoCobranza === "AUTORIZADA"
-        ) {
-          return true;
-        }
-
-        // Las NV libres conservan el rango
-        // original de fechas.
-
         return fecha >= hace3Dias;
       })
       .map((nv) => {
+
         // Eliminar control interno de la respuesta.
 
         const {
-          _integracionPermitida,
+          _datosConsistentes,
           ...notaVenta
         } = nv;
 
@@ -343,7 +356,7 @@ export async function GET(req: Request) {
 
       source: "google_sheets",
 
-      filtro: "ultimos_3_dias_mas_autorizadas",
+      filtro: "ultimos_3_dias_mas_retenidas",
 
       desde: hace3Dias.toISOString().slice(0, 10),
 
