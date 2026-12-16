@@ -158,7 +158,7 @@ export async function GET(req: Request) {
 
     const hace3Dias = new Date(hoy);
 
-    hace3Dias.setDate(hoy.getDate() - 3);
+    hace3Dias.setDate(hoy.getDate() - 2);
 
     // ==========================================
     // 4. AGRUPAR NOTAS DE VENTA COMPLETAS
@@ -315,12 +315,7 @@ export async function GET(req: Request) {
           return false;
         }
 
-        // Entregar todas las NV con NO,
-        // independientemente de su antigüedad.
-
-        if (nv.integrarSAP === "NO") {
-          return true;
-        }
+        
 
         // Las NV con SI mantienen
         // el rango habitual de fechas.
@@ -356,7 +351,7 @@ export async function GET(req: Request) {
 
       source: "google_sheets",
 
-      filtro: "ultimos_3_dias_mas_retenidas",
+      filtro: "ultimos_3_dias",
 
       desde: hace3Dias.toISOString().slice(0, 10),
 
