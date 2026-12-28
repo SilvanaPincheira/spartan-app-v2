@@ -111,6 +111,8 @@ export default function ResumenAvanceDiarioPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [exportandoPDF, setExportandoPDF] = useState(false);
+  const [errorPDF, setErrorPDF] = useState("");
 
   // ============================
   // MODAL GESTIÓN
@@ -370,6 +372,10 @@ export default function ResumenAvanceDiarioPage() {
     setEquipoFiltro("TODOS");
   }, [divisionFiltro]);
 
+  useEffect(() => {
+    setErrorPDF("");
+  }, [fechaCorte, zonaFiltro, divisionFiltro, equipoFiltro, rows]);
+
   // ============================
   // CÁLCULO FILA
   // ============================
@@ -538,6 +544,306 @@ export default function ResumenAvanceDiarioPage() {
       gestion,
     ]
   );
+
+  // ============================
+  // EXPORTAR PDF DEL RESUMEN FILTRADO
+  // ============================
+
+  async function descargarPDF() {
+    if (exportandoPDF || loading || error || !filtrados.length) return;
+
+    // Evita etiquetar datos de una fecha con otra fecha seleccionada.
+    const fechaReporte = filtrados[0].fecha_corte;
+    if (
+      fechaReporte !== fechaCorte ||
+      filtrados.some((r) => r.fecha_corte !== fechaReporte)
+    ) {
+      setErrorPDF("Pulsa Actualizar para cargar la fecha de corte antes de descargar el PDF.");
+      return;
+    }
+
+    setExportandoPDF(true);
+    setErrorPDF("");
+
+    try {
+      // Capturar los datos y filtros visibles antes de cargar las librerías.
+      type RGB = [number, number, number];
+      type Calculo = ReturnType<typeof calcular>;
+      type FilaPDF = {
+        tipo: "total" | "zona" | "detalle";
+        valores: Calculo;
+        celdas: string[];
+      };
+
+      const montoPDF = (valor: number) =>
+        money(valor).replace(/[\u00a0\u202f]/g, " ");
+
+      const construirFila = (
+        tipo: FilaPDF["tipo"],
+        zona: string,
+        nombre: string,
+        c: Calculo
+      ): FilaPDF => ({
+        tipo,
+        valores: c,
+        celdas: [
+          zona,
+          nombre,
+          montoPDF(c.meta),
+          montoPDF(c.quimicos),
+          porcentaje(c.avance),
+          montoPDF(c.otros),
+          montoPDF(c.ventaTotal),
+          montoPDF(c.proyeccion),
+          porcentaje(c.cumplimiento),
+          montoPDF(c.diferencia),
+          montoPDF(c.mitigacion),
+          montoPDF(c.total),
+          porcentaje(c.cumplimientoFinal),
+        ],
+      });
+
+      const filasPDF: FilaPDF[] = [
+        construirFila("total", "", "TOTAL", totalEmpresa),
+      ];
+
+      for (const [zona, lista] of grupos) {
+        filasPDF.push(
+          construirFila("zona", zona, `Total ${zona}`, totalizar(lista))
+        );
+
+        for (const r of lista) {
+          filasPDF.push(
+            construirFila("detalle", r.zona || "", r.vendedor, calcular(r))
+          );
+        }
+      }
+
+      const fechaVisible = fechaReporte.split("-").reverse().join("-");
+      const filtrosPDF =
+        `Zona: ${zonaFiltro}   |   División: ${divisionFiltro}   |   Equipo: ${equipoFiltro}`;
+      const cantidadEjecutivos = filtrados.length;
+
+      const [{ jsPDF }, { autoTable }] = await Promise.all([
+        import("jspdf"),
+        import("jspdf-autotable"),
+      ]);
+
+      const doc = new jsPDF({
+        orientation: "landscape",
+        unit: "mm",
+        format: "a4",
+        compress: true,
+      });
+
+      doc.setProperties({
+        title: "Resumen de Cierre Comercial",
+        subject: "Avance real y proyección de cierre",
+        author: "SpartanOne",
+      });
+
+      const ancho = doc.internal.pageSize.getWidth();
+      const alto = doc.internal.pageSize.getHeight();
+      const margen = 10;
+
+      const azul: RGB = [25, 49, 91];
+      const texto: RGB = [31, 41, 55];
+      const gris: RGB = [107, 114, 128];
+
+      // Mantiene la tabla debajo de los filtros, aun si sus nombres son largos.
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      const lineasFiltros: string[] = doc.splitTextToSize(
+        filtrosPDF,
+        ancho - margen * 2
+      );
+      const inicioTabla = 29 + lineasFiltros.length * 4;
+
+      const semaforo = (valor: number): { fondo: RGB; color: RGB } => {
+        if (valor >= 100) return {
+          fondo: [220, 252, 231], color: [22, 101, 52],
+        };
+        if (valor >= 80) return {
+          fondo: [254, 249, 195], color: [133, 77, 14],
+        };
+        return {
+          fondo: [254, 226, 226], color: [185, 28, 28],
+        };
+      };
+
+      // Ancho útil: 277 mm. Todas las columnas caben en una página A4 horizontal.
+      const anchos = [15, 44, 22, 23, 12, 21, 22, 24, 12, 23, 21, 25, 13];
+      const columnas = Object.fromEntries(
+        anchos.map((cellWidth, index) => [
+          index,
+          { cellWidth, halign: index < 2 ? "left" as const : "right" as const },
+        ])
+      );
+
+      autoTable(doc, {
+        startY: inicioTabla,
+        margin: { top: inicioTabla, bottom: 15, left: margen, right: margen },
+        tableWidth: anchos.reduce((a, b) => a + b, 0),
+        theme: "grid",
+        showHead: "everyPage",
+        rowPageBreak: "avoid",
+
+        head: [
+          [
+            {
+              content: "AVANCE REAL",
+              colSpan: 7,
+              styles: {
+                halign: "left",
+                fillColor: [229, 234, 241],
+                textColor: azul,
+                fontSize: 9,
+              },
+            },
+            {
+              content: "PROYECCIÓN / GESTIÓN DE CIERRE",
+              colSpan: 6,
+              styles: {
+                halign: "center",
+                fillColor: [254, 249, 195],
+                textColor: texto,
+                fontSize: 9,
+              },
+            },
+          ],
+          [
+            "Zona",
+            "Empleado Ventas",
+            "Meta del Mes",
+            "Vta Neta Químicos",
+            "% Tot",
+            "Venta Neta Otros",
+            "Venta Neta Total",
+            "Proyección Total Mes",
+            "% Cum",
+            "Diferencia",
+            "$$ Mitigación",
+            "Total",
+            "% Cum",
+          ],
+        ],
+        body: filasPDF.map((fila) => fila.celdas),
+
+        styles: {
+          font: "helvetica",
+          fontSize: 7.5,
+          cellPadding: { top: 2, bottom: 2, left: 1.3, right: 1.3 },
+          overflow: "linebreak",
+          valign: "middle",
+          lineWidth: 0.13,
+          lineColor: [210, 215, 222],
+          textColor: texto,
+        },
+        headStyles: {
+          fontStyle: "bold",
+          fontSize: 7.4,
+          halign: "center",
+          fillColor: [241, 243, 246],
+          textColor: texto,
+        },
+        columnStyles: columnas,
+
+        didParseCell: ({ section, row, column, cell }) => {
+          const col = column.index;
+
+          if (section === "head") {
+            if (row.index === 1) {
+              cell.styles.halign = "center";
+              if (col === 7 || col === 10) {
+                cell.styles.fillColor = [253, 224, 71];
+              } else if (col === 8 || col === 11 || col === 12) {
+                cell.styles.fillColor = [134, 239, 172];
+              }
+            }
+            return;
+          }
+
+          if (section !== "body") return;
+          const fila = filasPDF[row.index];
+          if (!fila) return;
+
+          const esTotal = fila.tipo !== "detalle";
+          const c = fila.valores;
+          cell.styles.fillColor = esTotal ? [229, 231, 235] : [255, 255, 255];
+          if (esTotal || col === 6 || col === 11) {
+            cell.styles.fontStyle = "bold";
+          }
+
+          if (col === 7 || col === 10) {
+            cell.styles.fillColor = esTotal ? [254, 249, 195] : [254, 252, 232];
+          } else if (col === 11) {
+            cell.styles.fillColor = esTotal ? [220, 252, 231] : [240, 253, 244];
+          } else if (col === 9) {
+            cell.styles.fillColor =
+              c.diferencia >= 0 ? [240, 253, 244] : [254, 242, 242];
+            cell.styles.textColor =
+              c.diferencia >= 0 ? [22, 101, 52] : [185, 28, 28];
+          } else if (col === 4 || col === 8 || col === 12) {
+            const valor =
+              col === 4 ? c.avance : col === 8 ? c.cumplimiento : c.cumplimientoFinal;
+            const color = semaforo(valor);
+            cell.styles.fillColor = color.fondo;
+            cell.styles.textColor = color.color;
+          }
+        },
+      });
+
+      // Encabezado y pie corporativos en todas las páginas.
+      const paginas = doc.getNumberOfPages();
+
+      for (let pagina = 1; pagina <= paginas; pagina++) {
+        doc.setPage(pagina);
+
+        doc.setFillColor(...azul);
+        doc.rect(margen, 8, ancho - margen * 2, 14, "F");
+        doc.setTextColor(255, 255, 255);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(14);
+        doc.text("SpartanOne", margen + 4, 16.8);
+        doc.setFontSize(11);
+        doc.text("Resumen de Cierre Comercial", ancho - margen - 4, 16.8, {
+          align: "right",
+        });
+
+        doc.setTextColor(...texto);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.5);
+        doc.text(`Fecha de corte: ${fechaVisible}`, margen, 27);
+        doc.text(
+          `${cantidadEjecutivos} registros de ejecutivos`,
+          ancho - margen,
+          27,
+          { align: "right" }
+        );
+
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8);
+        doc.setTextColor(...gris);
+        doc.text(lineasFiltros, margen, 31);
+
+        doc.setDrawColor(210, 215, 222);
+        doc.setLineWidth(0.2);
+        doc.line(margen, alto - 11, ancho - margen, alto - 11);
+        doc.setFontSize(7.5);
+        doc.text("SpartanOne | Control de Gestión | Montos en CLP", margen, alto - 6);
+        doc.text(`Página ${pagina} de ${paginas}`, ancho - margen, alto - 6, {
+          align: "right",
+        });
+      }
+
+      doc.save(`Resumen_Cierre_Comercial_${fechaReporte}.pdf`);
+    } catch (err) {
+      console.error("Error exportando resumen de cierre:", err);
+      setErrorPDF("No fue posible generar el PDF. Intenta nuevamente.");
+    } finally {
+      setExportandoPDF(false);
+    }
+  }
 
   // ============================
   // ABRIR GESTIÓN
@@ -709,12 +1015,12 @@ export default function ResumenAvanceDiarioPage() {
           </Link>
 
           <button
-            onClick={() =>
-              window.print()
-            }
-            className="rounded-lg bg-[#1f4ed8] px-4 py-2 text-sm font-semibold text-white hover:bg-[#163bb8]"
+            type="button"
+            onClick={descargarPDF}
+            disabled={exportandoPDF || loading || !!error || !filtrados.length}
+            className="rounded-lg bg-[#1f4ed8] px-4 py-2 text-sm font-semibold text-white hover:bg-[#163bb8] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Imprimir
+            {exportandoPDF ? "Generando PDF..." : "Descargar PDF"}
           </button>
         </div>
       </div>
@@ -829,6 +1135,12 @@ export default function ResumenAvanceDiarioPage() {
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-700">
           {error}
+        </div>
+      )}
+
+      {errorPDF && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-700 print:hidden">
+          {errorPDF}
         </div>
       )}
 
