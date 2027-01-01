@@ -44,8 +44,7 @@ import { createClientComponentClient } from "@supabase/auth-helpers-nextjs";
   function normalizarCodigo(value: unknown): string {
     return String(value ?? "")
       .trim()
-      .toUpperCase()
-      .replace(/\s+/g, "");
+      .toUpperCase();
   }
   
   function clamp(n: number, min: number, max: number) {
@@ -59,54 +58,6 @@ import { createClientComponentClient } from "@supabase/auth-helpers-nextjs";
       maximumFractionDigits: 0,
     });
   }
-  function parseFecha(v?: string): Date | null {
-    const s = (v || "").trim();
-  
-    if (!s) return null;
-  
-    const iso = new Date(s);
-  
-    if (!isNaN(iso.getTime())) {
-      return iso;
-    }
-  
-    const m = s.match(
-      /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/
-    );
-  
-    if (m) {
-      const dia = Number(m[1]);
-      const mes = Number(m[2]) - 1;
-      const anio = Number(m[3]);
-  
-      const fecha = new Date(
-        anio,
-        mes,
-        dia,
-        0,
-        0,
-        0,
-        0
-      );
-  
-      return isNaN(fecha.getTime())
-        ? null
-        : fecha;
-    }
-  
-    return null;
-  }
-  
-    function hoySinHora(): Date {
-    const t = new Date();
-  
-    return new Date(
-      t.getFullYear(),
-      t.getMonth(),
-      t.getDate()
-    );
-  }
-  
   function calcularFechaEntrega(): string {
     const ahora = new Date();
     const entrega = new Date(ahora);
@@ -245,46 +196,78 @@ type PrecioEspecial = {
   codigoSN: string;
   articulo: string;
   precio: number;
-  vencimiento?: string;   // como viene del sheet (texto/serial)
-  vencimientoMs?: number; // fecha normalizada a ms a medianoche
-  vigente?: boolean;      // true si no venció (o si no hay fecha, según tu regla)
+  fechaInicio: string;
+  vencimiento: string;
+  moneda: string;
+  validoSap: boolean;
+  tienePeriodos: boolean;
 };
-function parseFechaFlexible(v: any): Date | null {
-  if (v === null || v === undefined) return null;
 
-  // Excel serial (base 1899-12-30)
-  if (typeof v === "number" && Number.isFinite(v)) {
-    const base = new Date(1899, 11, 30).getTime();
-    const ms = base + Math.round(v * 86400000);
-    const d = new Date(ms);
-    return isNaN(d.getTime()) ? null : d;
-    }
-
-  const raw = String(v).trim();
-  if (!raw) return null;
-
-  // Quitar parte horaria si viene (" 00:00", "T00:00:00", etc.)
-  const s = raw.replace(/[T ]\d{1,2}:\d{2}(:\d{2})?.*$/, "");
-
-  // yyyy-mm-dd / yyyy.mm.dd / yyyy/mm/dd
-  let m = s.match(/^(\d{4})[.\-\/](\d{1,2})[.\-\/](\d{1,2})$/);
-  if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
-
-  // dd-mm-yyyy / dd.mm.yyyy / dd/mm/yyyy  (y también año de 2 dígitos)
-  m = s.match(/^(\d{1,2})[.\-\/](\d{1,2})[.\-\/](\d{2}|\d{4})$/);
-  if (m) {
-    let y = +m[3];
-    if (y < 100) y += 2000; // asume 20xx para años de 2 dígitos
-    return new Date(y, +m[2] - 1, +m[1]);
-  }
-
-  const t = Date.parse(raw);
-  return isNaN(t) ? null : new Date(t);
+// Las fechas de SAP son fechas calendario, no instantes UTC.
+function fechaHoyChile(): string {
+  const partes = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const parte = (tipo: string) => partes.find((p) => p.type === tipo)?.value ?? "";
+  return `${parte("year")}-${parte("month")}-${parte("day")}`;
 }
 
+function fechaSap(value: unknown): string {
+  if (value === "" || value === null) return "";
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error("Fecha de precio especial inválida");
+  }
+  const fecha = new Date(value + "T00:00:00Z");
+  if (!Number.isFinite(fecha.getTime()) || fecha.toISOString().slice(0, 10) !== value) {
+    throw new Error("Fecha de precio especial inválida");
+  }
+  return value;
+}
 
-function startOfDayMs(d: Date) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+async function consultarPreciosEspeciales(signal?: AbortSignal): Promise<PrecioEspecial[]> {
+  const res = await fetch("/api/precios-especiales", {
+    cache: "no-store",
+    signal,
+  });
+  const json = await res.json();
+  if (!res.ok || json?.success !== true || json?.source !== "supabase") {
+    throw new Error(json?.error || "No se pudieron consultar los precios especiales");
+  }
+  if (
+    !Array.isArray(json.data) ||
+    json.count !== json.data.length ||
+    typeof json.ultimaSincronizacion !== "string" ||
+    !Number.isFinite(Date.parse(json.ultimaSincronizacion))
+  ) {
+    throw new Error("Respuesta de precios especiales incompleta");
+  }
+
+  return json.data.map((p: any): PrecioEspecial => {
+    if (
+      !p ||
+      typeof p.codigoSN !== "string" || !p.codigoSN.trim() ||
+      typeof p.articulo !== "string" || !p.articulo.trim() ||
+      typeof p.precio !== "number" || !Number.isFinite(p.precio) ||
+      typeof p.moneda !== "string" ||
+      typeof p.validoSap !== "boolean" ||
+      typeof p.tienePeriodos !== "boolean"
+    ) {
+      throw new Error("Registro de precio especial inválido");
+    }
+    return {
+      codigoSN: normalizarCodigo(p.codigoSN),
+      articulo: normalizarCodigo(p.articulo),
+      precio: p.precio,
+      fechaInicio: fechaSap(p.fechaInicio),
+      vencimiento: fechaSap(p.vencimiento),
+      moneda: p.moneda.trim().toUpperCase(),
+      validoSap: p.validoSap,
+      tienePeriodos: p.tienePeriodos,
+    };
+  });
 }
 
 type Line = {
@@ -299,6 +282,7 @@ type Line = {
   total: number;
   isEspecial: boolean;
   isBloqueado: boolean;
+  bloqueoEspecial?: string;
 };
 
 type AdjuntoNV = {
@@ -363,6 +347,8 @@ const nvToDuplicate = searchParams.get("duplicar");
   /* ----- Estado: Productos/Precios -----*/
   const [productos, setProductos] = useState<Product[]>([]);
   const [preciosEspeciales, setPreciosEspeciales] = useState<PrecioEspecial[]>([]);
+  const [estadoPreciosEspeciales, setEstadoPreciosEspeciales] =
+    useState<"cargando" | "listos" | "error">("cargando");
   const [lines, setLines] = useState<Line[]>([]);
 
   /* ----- Estado: Metadatos/UX ----- */
@@ -473,16 +459,6 @@ const [region, setRegion] = useState<string>("RM");
       setCargandoCorrelativo(false);
     }
   }
-
-  function especialVigente(pe?: PrecioEspecial | null) {
-    if (!pe) return false;
-    if (!pe.vencimiento) return true;
-    const f = parseFecha(pe.vencimiento);
-    if (!f) return true;
-    const fv = new Date(f.getFullYear(), f.getMonth(), f.getDate()).getTime();
-    return hoySinHora().getTime() <= fv;
-  };
-  
 
   /* ==========================================================================
      [E] EFECTOS: Inicialización y carga de datos
@@ -890,90 +866,23 @@ useEffect(() => {
   })();
 }, [region]);
 
-// Precios especiales
+// Precios especiales: SAP SQL -> Supabase -> API interna autenticada.
 useEffect(() => {
+  const controller = new AbortController();
   (async () => {
-    const { id, gid } = normalizeGoogleSheetUrl(
-      "https://docs.google.com/spreadsheets/d/1UXVAxwzg-Kh7AWCPnPbxbEpzXnRPR2pDBKrRUFNZKZo/edit?gid=2117069636#gid=2117069636"
-    );
-
-    if (!id) return;
-
-    const rows = await loadSheetSmart(
-      id,
-      gid,
-      "Precios especiales"
-    );
-
-    const hoy = startOfDayMs(new Date());
-
-    const list: PrecioEspecial[] = rows
-      .map((r) => {
-        const vencRaw = String(
-          (r as any).Vencimiento ??
-            (r as any)["Fecha Vencimiento"] ??
-            (r as any)["Fecha vencimiento"] ??
-            ""
-        ).trim();
-
-        const d = parseFechaFlexible(vencRaw);
-        const vencMs = d
-          ? startOfDayMs(d)
-          : undefined;
-
-        const vigente =
-          vencMs !== undefined &&
-          hoy <= vencMs;
-
-        return {
-          codigoSN: normalizarCodigo(
-            (r as any)["Código SN"] ??
-              (r as any)["Codigo SN"] ??
-              ""
-          ),
-
-          articulo: normalizarCodigo(
-            (r as any)["Número de artículo"] ??
-              (r as any)["Numero de articulo"] ??
-              ""
-          ),
-
-          precio: num(
-            (r as any)["Precio especial"] ?? 0
-          ),
-
-          vencimiento: vencRaw,
-          vencimientoMs: vencMs,
-          vigente,
-        };
-      })
-      .filter(
-        (precio) =>
-          precio.codigoSN &&
-          precio.articulo &&
-          precio.precio > 0
-      );
-
-    console.log(
-      "✅ Precios especiales cargados:",
-      list.length
-    );
-
-    setPreciosEspeciales(list);
-  })().catch((e) => {
-    console.error(
-      "❌ Error cargando precios especiales:",
-      e
-    );
-
-    setErrorMsg(
-      `Precios especiales: ${
-        e instanceof Error
-          ? e.message
-          : String(e)
-      }`
-    );
-  });
+    try {
+      const list = await consultarPreciosEspeciales(controller.signal);
+      if (controller.signal.aborted) return;
+      setPreciosEspeciales(list);
+      setEstadoPreciosEspeciales("listos");
+      console.log("✅ Precios especiales cargados desde Supabase:", list.length);
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      console.error("❌ Error cargando precios especiales:", e);
+      setEstadoPreciosEspeciales("error");
+    }
+  })();
+  return () => controller.abort();
 }, []);
 
   /* ==========================================================================
@@ -1031,61 +940,73 @@ useEffect(() => {
     out.total = precioPresentacion * (num(out.qty) || 0);
     return out;
   }
-  // --- aplica precio especial / bloqueo por vencimiento sobre una fila ---
-function applyEspecial(row: Line): Line {
-  let out: Line = {
-    ...row,
-    isEspecial: false,
-    isBloqueado: false,
-    especialPrice: 0,
-  };
+  // Aplica precios por CardCode exacto (cada sucursal conserva su código)
+  // y por artículo. No se toman precios de otra sucursal del mismo RUT.
+  function applyEspecial(
+    row: Line,
+    lista: PrecioEspecial[] = preciosEspeciales,
+    hoy: string = fechaHoyChile()
+  ): Line {
+    const out: Line = {
+      ...row,
+      isEspecial: false,
+      isBloqueado: false,
+      especialPrice: 0,
+      bloqueoEspecial: undefined,
+    };
 
-  if (!clientCode || !out.code) return computeLine(out);
-
-  // 1) Buscar TODOS los especiales que calzan
-// Normaliza para evitar problemas por espacios o mayúsculas
-const matches = preciosEspeciales.filter(
-  (p) =>
-    normalizarCodigo(p.codigoSN) === normalizarCodigo(clientCode) &&
-    normalizarCodigo(p.articulo) === normalizarCodigo(out.code)
-);
-  if (matches.length) {
-    const hoy = startOfDayMs(new Date());
-
-    // ordenar por vencimiento descendente (más nuevo primero)
-    const byVencDesc = (a: PrecioEspecial, b: PrecioEspecial) =>
-      (b.vencimientoMs ?? 0) - (a.vencimientoMs ?? 0);
-
-    // 2) Preferir vigentes; si no hay vigentes, tomar el de vencimiento más reciente
-    const vigentes = matches.filter((m) => (m.vencimientoMs ?? Infinity) >= hoy);
-    const pe = (vigentes.length ? vigentes : matches).sort(byVencDesc)[0];
-    const vigente = (pe.vencimientoMs ?? Infinity) >= hoy;
-
-    if (vigente) {
-      out.isEspecial = true;
-      out.especialPrice = Number(
-        (pe.precio || 0).toFixed(2)
-      );
-      out.descuento = 0;
-    } else {
-      out.isBloqueado = true;      // ❌ especial vencido -> bloquear
+    // No arrastrar el precio especial anterior al cambiar de cliente/artículo
+    // o cuando SAP elimina el precio especial.
+    if (row.isEspecial || row.isBloqueado) {
       out.precioVenta = 0;
-      out.total = 0;
+      out.descuento = 0;
     }
 
-    // (opcional) log para depurar qué fecha tomó
-    console.debug("PE match", {
-      cliente: clientCode,
-      articulo: out.code,
-      vencimiento: pe.vencimiento,
-      vencimientoMs: pe.vencimientoMs,
-      vigente,
-    });
+    if (!clientCode || !out.code) return computeLine(out);
+
+    const matches = lista.filter(
+      (p) =>
+        p.codigoSN === normalizarCodigo(clientCode) &&
+        p.articulo === normalizarCodigo(out.code)
+    );
+
+    if (!matches.length) return computeLine(out);
+
+    const bloquear = (motivo: string): Line => {
+      out.isBloqueado = true;
+      out.bloqueoEspecial = motivo;
+      out.precioVenta = 0;
+      out.total = 0;
+      return computeLine(out);
+    };
+
+    if (matches.length !== 1) return bloquear("Precio especial duplicado: requiere revisión");
+
+    const pe = matches[0];
+    if (!pe.validoSap) return bloquear("Precio especial no habilitado en SAP");
+    if (pe.moneda !== "$" && pe.moneda !== "CLP") {
+      return bloquear("Moneda de precio especial no admitida");
+    }
+    if (pe.tienePeriodos) return bloquear("Precio especial con períodos: requiere revisión");
+    if (pe.precio <= 0 || Number(pe.precio.toFixed(2)) <= 0) {
+      return bloquear("Precio especial inválido: requiere revisión");
+    }
+    if (pe.fechaInicio && pe.vencimiento && pe.fechaInicio > pe.vencimiento) {
+      return bloquear("Fechas de precio especial inconsistentes");
+    }
+    if (pe.vencimiento && pe.vencimiento < hoy) {
+      return bloquear("Precio especial vencido");
+    }
+    // Si comienza en el futuro, todavía corresponde usar la lista normal.
+    if (pe.fechaInicio && pe.fechaInicio > hoy) return computeLine(out);
+
+    // Una fecha de vencimiento vacía es válida indefinidamente
+    // mientras SAP mantenga habilitado el precio especial.
+    out.isEspecial = true;
+    out.especialPrice = Number(pe.precio.toFixed(2));
+    out.descuento = 0;
+    return computeLine(out);
   }
-
-  return computeLine(out);
-}
-
 
   /* ==========================================================================
    [G] MANEJO DE LÍNEAS
@@ -1225,8 +1146,10 @@ const matches = preciosEspeciales.filter(
 
   // Reaplica precio especial / bloqueo al cambiar cliente o la lista de especiales
 useEffect(() => {
-  setLines((old) => old.map((r) => (r.code ? applyEspecial(r) : r)));
-}, [clientCode, preciosEspeciales]);
+  if (estadoPreciosEspeciales !== "listos") return;
+  const hoy = fechaHoyChile();
+  setLines((old) => old.map((r) => (r.code ? applyEspecial(r, preciosEspeciales, hoy) : r)));
+}, [clientCode, preciosEspeciales, estadoPreciosEspeciales]);
 
 
  const subtotal = useMemo(
@@ -1320,6 +1243,62 @@ useEffect(() => {
     console.log("PAYLOAD NV A SHEETS:", payload);
 
     const request = (async () => {
+      // Verifica de nuevo en Supabase justo antes de guardar (ambos botones).
+      // Si cambió el precio, se actualiza la pantalla pero NO se graba la NV
+      // hasta que el ejecutivo revise los valores y confirme otra vez.
+      if (estadoPreciosEspeciales === "cargando") {
+        throw new Error("Espera a que termine la carga de precios especiales.");
+      }
+
+      let preciosActuales: PrecioEspecial[];
+      try {
+        preciosActuales = await consultarPreciosEspeciales();
+      } catch (e) {
+        setEstadoPreciosEspeciales("error");
+        const detalle = e instanceof Error ? e.message : String(e);
+        throw new Error("No se puede guardar sin validar los precios especiales: " + detalle);
+      }
+
+      const hoy = fechaHoyChile();
+      const lineasVerificadas = lines.map((r) =>
+        r.code ? applyEspecial(r, preciosActuales, hoy) : r
+      );
+      const cambiaron = lineasVerificadas.some((r, i) => {
+        const anterior = lines[i];
+        return (
+          r.isEspecial !== anterior.isEspecial ||
+          r.isBloqueado !== anterior.isBloqueado ||
+          r.bloqueoEspecial !== anterior.bloqueoEspecial ||
+          r.especialPrice !== anterior.especialPrice ||
+          r.precioVenta !== anterior.precioVenta ||
+          r.descuento !== anterior.descuento ||
+          r.total !== anterior.total
+        );
+      });
+
+      if (JSON.stringify(preciosActuales) !== JSON.stringify(preciosEspeciales)) {
+        setPreciosEspeciales(preciosActuales);
+      }
+      setEstadoPreciosEspeciales("listos");
+
+      if (cambiaron) {
+        // Reaplicar sobre el estado actual sin perder las ediciones de la UI.
+        setLines((actuales) => actuales.map((r) =>
+          r.code ? applyEspecial(r, preciosActuales, hoy) : r
+        ));
+      }
+
+      const bloqueadas = lineasVerificadas.filter((r) => r.isBloqueado);
+      if (bloqueadas.length) {
+        throw new Error(
+          "No se puede guardar: " +
+          bloqueadas.map((r) => `${r.code}: ${r.bloqueoEspecial || "precio especial no autorizado"}`).join("; ")
+        );
+      }
+      if (cambiaron) {
+        throw new Error("Se actualizaron los precios de la Nota de Venta. Revisa los valores y vuelve a guardar.");
+      }
+
       const res = await fetch("/api/save-to-sheets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1612,9 +1591,6 @@ if (!numeroNV?.trim()) {
 if (lines.length === 0) {
   throw new Error("Agrega al menos un ítem antes de guardar.");
 }
-if (lines.some((l) => l.isBloqueado)) {
-  throw new Error("No puedes guardar: hay precios especiales vencidos en la tabla.");
-}
 
 // 🚨 NUEVA VALIDACIÓN: Descuentos superiores al 20%
 const descuentosInvalidos = lines.filter((l) => l.descuento > 20);
@@ -1766,6 +1742,16 @@ const resMail = await fetch("/api/send-notaventa", {
         </header>
 
         {/* Mensajes globales */}
+        {estadoPreciosEspeciales === "cargando" && (
+          <div className="mb-3 rounded bg-blue-50 text-blue-700 px-3 py-2 text-sm border border-blue-200">
+            Consultando precios especiales desde SAP…
+          </div>
+        )}
+        {estadoPreciosEspeciales === "error" && (
+          <div className="mb-3 rounded bg-red-50 text-red-700 px-3 py-2 text-sm border border-red-200">
+            No se pudieron validar los precios especiales. Se volverán a consultar al intentar guardar.
+          </div>
+        )}
         {!!errorMsg && (
           <div className="mb-3 rounded bg-red-50 text-red-700 px-3 py-2 text-sm border border-red-200">
             {errorMsg}
@@ -2016,7 +2002,7 @@ const resMail = await fetch("/api/send-notaventa", {
                         )}
                         {r.isBloqueado && (
                           <div className="text-[10px] text-red-600 mt-1 print:hidden">
-                            ❌ Precio especial vencido (corrige para continuar)
+                            ❌ {r.bloqueoEspecial || "Precio especial no autorizado"}
                           </div>
                         )}
                       </td>
@@ -2265,12 +2251,6 @@ const resMail = await fetch("/api/send-notaventa", {
           if (lines.length === 0) {
             throw new Error(
               "Agrega al menos un ítem antes de guardar."
-            );
-          }
-
-          if (lines.some((l) => l.isBloqueado)) {
-            throw new Error(
-              "No puedes guardar: hay precios especiales vencidos en la tabla."
             );
           }
 
