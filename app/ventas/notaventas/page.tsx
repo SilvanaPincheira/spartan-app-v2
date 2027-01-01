@@ -1816,15 +1816,8 @@ const resMail = await fetch("/api/send-notaventa", {
             </label>
 
             <label className="flex flex-col gap-1">
-              <span className="font-medium">Código Cliente</span>
-              <select
-                className="w-full border rounded px-2 py-1"
-                value={clientCode}
-                onChange={(e) => handleCodigoChange(e.target.value)}
-              >
-                <option value="">Seleccione…</option>
-                <label className="flex flex-col gap-1">
   <span className="font-medium">Código Cliente</span>
+
   <select
     className="w-full border rounded px-2 py-1"
     value={clientCode}
@@ -1838,12 +1831,8 @@ const resMail = await fetch("/api/send-notaventa", {
         {nombreConVariosRut ? ` — RUT: ${c.rut}` : ""}
       </option>
     ))}
-
   </select>
 </label>
-              </select>
-            </label>
-
             <label className="flex flex-col gap-1">
               <span className="font-medium">Ejecutivo</span>
               <input className="w-full border rounded px-2 py-1" value={ejecutivo} readOnly />
