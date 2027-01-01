@@ -237,6 +237,7 @@ type Client = {
   codigo: string;
   ejecutivo: string;
   direccion: string;
+  comuna: string;
 };
 type Product = { code: string; name: string; price_list: number; kilos: number };
 
@@ -314,6 +315,28 @@ export default function NotaVentaPage() {
   /* ----- Estado: Cliente ----- */
   const [clients, setClients] = useState<Client[]>([]);
   const [clientName, setClientName] = useState("");
+  const nombresClientes = useMemo(() => {
+    const nombres = new Map<string, string>();
+  
+    clients.forEach((c) => {
+      const clave = normalize(c.nombre);
+  
+      if (clave && !nombres.has(clave)) {
+        nombres.set(clave, c.nombre);
+      }
+    });
+  
+    return Array.from(nombres.values()).sort(
+      (a, b) => a.localeCompare(b, "es")
+    );
+  }, [clients]);
+  
+  const clientesDelNombre = clients.filter(
+    (c) => normalize(c.nombre) === normalize(clientName)
+  );
+  
+  const nombreConVariosRut =
+    new Set(clientesDelNombre.map((c) => c.rut)).size > 1;
   const [clientRut, setClientRut] = useState("");
   const [ejecutivo, setEjecutivo] = useState("");
   const [clientCode, setClientCode] = useState("");
@@ -537,6 +560,7 @@ useEffect(() => {
         ejecutivo: c.ejecutivo,
         codigo: c.cardcode,
         direccion: c.direccion,
+        comuna: c.comuna ?? "",
       }));
 
       setClients(list);
@@ -1352,32 +1376,45 @@ useEffect(() => {
   /* ==========================================================================
      [H] CLIENTE: eventos
      ========================================================================== */
-  function handleNombreChange(val: string) {
-    setClientName(val);
-    const row = clients.find((c) => normalize(c.nombre) === normalize(val));
-    if (row) {
-      setClientRut(row.rut || "");
+     function handleNombreChange(val: string) {
+      setClientName(val);
+    
+      const coincidencias = clients.filter(
+        (c) => normalize(c.nombre) === normalize(val)
+      );
+    
+      const ruts = new Set(coincidencias.map((c) => c.rut));
+      const ejecutivos = new Set(
+        coincidencias.map((c) => c.ejecutivo)
+      );
+    
+      setClientRut(
+        ruts.size === 1 ? coincidencias[0].rut : ""
+      );
+    
+      setEjecutivo(
+        ejecutivos.size === 1
+          ? coincidencias[0].ejecutivo
+          : ""
+      );
+    
       setClientCode("");
-      setEjecutivo(row.ejecutivo || "");
-      setDireccion("");
-      setComuna("");
-    } else {
-      setClientRut("");
-      setClientCode("");
-      setEjecutivo("");
       setDireccion("");
       setComuna("");
     }
-  }
-  function handleCodigoChange(val: string) {
-    setClientCode(val);
-    const row = clients.find((c) => c.codigo === val);
-    if (row) {
-      setClientRut(row.rut || "");
-      setEjecutivo(row.ejecutivo || "");
-      setDireccion(row.direccion || "");
+    
+    function handleCodigoChange(val: string) {
+      setClientCode(val);
+    
+      const row = clientesDelNombre.find(
+        (c) => c.codigo === val
+      );
+    
+      setClientRut(row?.rut || "");
+      setEjecutivo(row?.ejecutivo || "");
+      setDireccion(row?.direccion || "");
+      setComuna(row?.comuna || "");
     }
-  }
 
   /* ==========================================================================
      [I] ACCIONES (limpiar/imprimir/guardar+pdf+email)
@@ -1767,10 +1804,10 @@ const resMail = await fetch("/api/send-notaventa", {
                 list="clientesList"
               />
               <datalist id="clientesList">
-                {clients.map((c, i) => (
-                  <option key={`${c.codigo}-${i}`} value={c.nombre} />
-                ))}
-              </datalist>
+  {nombresClientes.map((nombre) => (
+    <option key={nombre} value={nombre} />
+  ))}
+</datalist>
             </label>
 
             <label className="flex flex-col gap-1">
@@ -1786,13 +1823,24 @@ const resMail = await fetch("/api/send-notaventa", {
                 onChange={(e) => handleCodigoChange(e.target.value)}
               >
                 <option value="">Seleccione…</option>
-                {clients
-                  .filter((c) => normalize(c.nombre) === normalize(clientName))
-                  .map((c) => (
-                    <option key={c.codigo} value={c.codigo}>
-                      {c.codigo} — {c.direccion}
-                    </option>
-                  ))}
+                <label className="flex flex-col gap-1">
+  <span className="font-medium">Código Cliente</span>
+  <select
+    className="w-full border rounded px-2 py-1"
+    value={clientCode}
+    onChange={(e) => handleCodigoChange(e.target.value)}
+  >
+    <option value="">Seleccione…</option>
+
+    {clientesDelNombre.map((c) => (
+      <option key={c.codigo} value={c.codigo}>
+        {c.codigo} — {c.direccion}
+        {nombreConVariosRut ? ` — RUT: ${c.rut}` : ""}
+      </option>
+    ))}
+
+  </select>
+</label>
               </select>
             </label>
 
