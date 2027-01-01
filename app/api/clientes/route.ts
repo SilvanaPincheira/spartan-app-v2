@@ -1,29 +1,41 @@
 import { NextResponse } from "next/server";
-import Papa from "papaparse";
 import { createRouteHandlerClient } from "@supabase/auth-helpers-nextjs";
+import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 
-const URL =
-  "https://docs.google.com/spreadsheets/d/e/2PACX-1vTHJGESD71DkWv2kZWuYhuVMOPVKMp5S4eclXT7J7Yy9OUOIvh8mpdpGUNXCM5_XuPrThaoCefkPvzm/pub?output=csv";
+export const dynamic = "force-dynamic";
 
-// Normaliza cabeceras
-function normalize(val: string) {
-  return val
-    ?.toLowerCase()
-    .trim()
-    .replace(/\s+/g, "_")
-    .replace(/[^\w_]/g, "");
+const TAMANO_PAGINA = 500;
+
+function respuestaClientes(data: any[]) {
+  return NextResponse.json(
+    {
+      success: true,
+      count: data.length,
+      data,
+    },
+    {
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
 }
 
 export async function GET() {
   try {
-    // 1️⃣ Usuario autenticado
-    const supabase = createRouteHandlerClient({ cookies });
+    // ==========================================
+    // 1. AUTENTICAR USUARIO
+    // ==========================================
+
+    const auth = createRouteHandlerClient({ cookies });
+
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+      error: authError,
+    } = await auth.auth.getUser();
 
-    if (!user) {
+    if (authError || !user) {
       return NextResponse.json(
         { error: "No autenticado" },
         { status: 401 }
@@ -32,66 +44,147 @@ export async function GET() {
 
     const email = user.email?.toLowerCase().trim() ?? "";
 
-    // 2️⃣ Leer CSV
-    const res = await fetch(URL, { cache: "no-store" });
-    if (!res.ok) throw new Error("No se pudo obtener el CSV");
+    if (!email) {
+      return NextResponse.json(
+        { error: "Usuario sin correo registrado" },
+        { status: 403 }
+      );
+    }
 
-    const text = await res.text();
+    // ==========================================
+    // 2. CONEXIÓN SEGURA A SUPABASE
+    // ==========================================
 
-    // 3️⃣ Parsear CSV
-    const parsed = Papa.parse(text, {
-      header: true,
-      skipEmptyLines: true,
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!url || !key) {
+      throw new Error("Falta configuración de Supabase");
+    }
+
+    const db = createClient(url, key, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
     });
 
-    if (!parsed.meta.fields)
-      throw new Error("No se detectaron cabeceras");
+    // ==========================================
+    // 3. VALIDAR EJECUTIVO ACTIVO
+    // ==========================================
 
-    const headers = parsed.meta.fields.map(normalize);
+    const { data: ejecutivos, error: ejecutivoError } =
+      await db
+        .from("ejecutivos")
+        .select("id")
+        .eq("email", email)
+        .eq("activo", true)
+        .limit(1);
 
-    // 4️⃣ Normalizar filas
-    const rows = (parsed.data as any[]).map((row) => {
-      const obj: any = {};
-      headers.forEach((h, i) => {
-        const original = parsed.meta.fields?.[i] ?? "";
-        obj[h] = (row[original] ?? "").toString().trim();
-      });
-      return obj;
-    });
+    if (ejecutivoError) {
+      throw ejecutivoError;
+    }
 
-    // 5️⃣ Filtrar por EMAIL_COL
-    const filtered = rows.filter((r) => {
-      const emailCol = r.email_col?.toLowerCase().trim();
-      return emailCol && emailCol === email;
-    });
+    if (!ejecutivos?.length) {
+      return respuestaClientes([]);
+    }
 
-    // 6️⃣ 🔒 SANITIZAR / CONTRATO DEL BACKEND
-    const data = filtered.map((r) => ({
-      cardcode: r.cardcode ?? "",
-      cardname: r.cardname ?? r.nombre ?? "",
-      rut: r.rut ?? r.lictradnum ?? "",
-      ejecutivo: r.empleado_ventas ?? "",
-      direccion:
-        r.direccion_despacho ??
-        r.dirección_despacho ??
-        r.address ??
-        "",
-      comuna: r.comuna ?? r.despacho_comuna ?? "",
-      ciudad: r.ciudad ?? r.despacho_ciudad ?? "",
+    // ==========================================
+    // 4. OBTENER CÓDIGOS SAP AUTORIZADOS
+    // ==========================================
+
+    const { data: correspondencias, error: errorCorrespondencias } =
+      await db
+        .from("ejecutivos_correspondencias")
+        .select("slpcode")
+        .eq("email_ejecutivo", email)
+        .eq("validado", true);
+
+    if (errorCorrespondencias) {
+      throw errorCorrespondencias;
+    }
+
+    const codigosEjecutivos =
+      (correspondencias ?? []).map((e) => e.slpcode);
+
+    if (!codigosEjecutivos.length) {
+      return respuestaClientes([]);
+    }
+
+    // ==========================================
+    // 5. CONSULTAR CLIENTES DESDE SUPABASE
+    // ==========================================
+    //
+    // Solo clientes activos correspondientes
+    // al ejecutivo autenticado.
+    //
+    // Consulta paginada para evitar el límite
+    // de registros por solicitud.
+    // ==========================================
+
+    const clientes: any[] = [];
+
+    let desde = 0;
+
+    while (true) {
+      const { data: filas, error } = await db
+        .from("clientes_sn")
+        .select(`
+          codigo_cliente,
+          nombre_cliente,
+          rut,
+          ejecutivo,
+          direccion,
+          comuna,
+          ciudad
+        `)
+        .eq("activo", true)
+        .eq("email_ejecutivo", email)
+        .in("slpcode", codigosEjecutivos)
+        .order("codigo_cliente", { ascending: true })
+        .range(desde, desde + TAMANO_PAGINA - 1);
+
+      if (error) {
+        throw error;
+      }
+
+      clientes.push(...(filas ?? []));
+
+      if (!filas || filas.length < TAMANO_PAGINA) {
+        break;
+      }
+
+      desde += TAMANO_PAGINA;
+    }
+
+    // ==========================================
+    // 6. CONSERVAR CONTRATO ORIGINAL
+    // ==========================================
+
+    const data = clientes.map((r) => ({
+      cardcode: r.codigo_cliente ?? "",
+      cardname: r.nombre_cliente ?? "",
+      rut: r.rut ?? "",
+      ejecutivo: r.ejecutivo ?? "",
+      direccion: r.direccion ?? "",
+      comuna: r.comuna ?? "",
+      ciudad: r.ciudad ?? "",
     }));
 
-    // 7️⃣ Respuesta final
-    return NextResponse.json({
-      success: true,
-      count: data.length,
-      data,
-    });
+    // ==========================================
+    // 7. RESPUESTA FINAL
+    // ==========================================
+
+    return respuestaClientes(data);
+
   } catch (err: any) {
-    console.error("❌ Error /api/clientes:", err);
+    console.error("Error /api/clientes:", err);
+
     return NextResponse.json(
       {
         error: "No se pudo leer Clientes",
-        details: err.message,
+        details: "Error consultando el maestro de clientes",
       },
       { status: 500 }
     );
