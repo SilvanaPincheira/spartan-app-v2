@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { Resend } from "resend";
 
-type SheetRow = Record<string, string>;
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+const TAMANO_PAGINA = 500;
+const TAMANO_LOTE = 100;
+const MAX_ANTIGUEDAD_MINUTOS = 30;
+const DIA_MS = 86_400_000;
 
 type RegistroVencimiento = {
   codigoSN: string;
@@ -14,22 +22,55 @@ type RegistroVencimiento = {
   correoEjecutivo: string;
 };
 
-function num(value: unknown) {
-  if (typeof value === "string") {
-    let cleaned = value.trim().replace(/\s/g, "");
+type PrecioSap = {
+  codigo_cliente: string;
+  nombre_cliente: string | null;
+  codigo_articulo: string;
+  descripcion_articulo: string | null;
+  precio_especial: number;
+  fecha_vencimiento: string;
+};
 
-    if (cleaned.includes(",")) {
-      cleaned = cleaned
-        .replace(/\./g, "")
-        .replace(",", ".");
-    }
+type ClienteAutorizado = {
+  nombre: string;
+  correo: string;
+  ejecutivo: string;
+};
 
-    const parsed = Number(cleaned);
-    return Number.isFinite(parsed) ? parsed : 0;
+function respuesta(data: object, status = 200) {
+  return NextResponse.json(data, {
+    status,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+
+function fechaChile(ahora = new Date()): string {
+  const partes = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(ahora);
+  const parte = (tipo: string) =>
+    partes.find((p) => p.type === tipo)?.value ?? "";
+  return [parte("year"), parte("month"), parte("day")].join("-");
+}
+
+function fechaCalendarioMs(fecha: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+    throw new Error("Fecha SAP inválida");
   }
+  const ms = Date.parse(fecha + "T00:00:00Z");
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== fecha) {
+    throw new Error("Fecha SAP inválida");
+  }
+  return ms;
+}
 
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+function sumarDias(fecha: string, dias: number) {
+  return new Date(fechaCalendarioMs(fecha) + dias * DIA_MS)
+    .toISOString()
+    .slice(0, 10);
 }
 
 function money(value: number) {
@@ -40,164 +81,206 @@ function money(value: number) {
   });
 }
 
-function parseCsv(text: string): SheetRow[] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
-  const pushCell = () => {
-    row.push(cell);
-    cell = "";
-  };
+function normalizarCorreo(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase();
+}
 
-  const pushRow = () => {
-    if (row.length) rows.push(row);
-    row = [];
-  };
+function correoValido(correo: string): boolean {
+  return /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(correo);
+}
 
-  const content = String(text || "").replace(/\r/g, "");
+async function ultimaSincronizacion(db: SupabaseClient): Promise<string | null> {
+  const { data, error } = await db
+    .from("precios_especiales")
+    .select("sincronizado_en")
+    .eq("presente_sap", true)
+    .order("sincronizado_en", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data?.sincronizado_en ?? null;
+}
 
-  for (let i = 0; i < content.length; i++) {
-    const char = content[i];
+function sincronizacionVigente(sync: string | null): sync is string {
+  if (!sync) return false;
+  const minutos = (Date.now() - Date.parse(sync)) / 60000;
+  return Number.isFinite(minutos) && minutos >= 0 &&
+    minutos <= MAX_ANTIGUEDAD_MINUTOS;
+}
 
-    if (inQuotes) {
-      if (char === '"') {
-        if (content[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += char;
+// Ejecutivos activos y sus correspondencias SAP validadas.
+async function leerAutorizaciones(db: SupabaseClient) {
+  const ejecutivos = new Map<string, string>();
+  const correspondencias = new Map<string, Set<number>>();
+
+  for (let desde = 0; ; desde += TAMANO_PAGINA) {
+    const { data, error } = await db
+      .from("ejecutivos")
+      .select("id,nombre,email")
+      .eq("activo", true)
+      .order("id", { ascending: true })
+      .range(desde, desde + TAMANO_PAGINA - 1);
+    if (error) throw error;
+
+    for (const row of data ?? []) {
+      const correo = normalizarCorreo(row.email);
+      if (!correoValido(correo) || !row.nombre) continue;
+      if (ejecutivos.has(correo)) {
+        throw new Error("Existe un correo duplicado entre ejecutivos activos");
       }
-    } else {
-      if (char === '"') {
-        inQuotes = true;
-      } else if (char === ",") {
-        pushCell();
-      } else if (char === "\n") {
-        pushCell();
-        pushRow();
-      } else {
-        cell += char;
+      ejecutivos.set(correo, row.nombre);
+    }
+    if (!data || data.length < TAMANO_PAGINA) break;
+  }
+
+  for (let desde = 0; ; desde += TAMANO_PAGINA) {
+    const { data, error } = await db
+      .from("ejecutivos_correspondencias")
+      .select("email_ejecutivo,slpcode")
+      .eq("validado", true)
+      .order("email_ejecutivo", { ascending: true })
+      .order("slpcode", { ascending: true })
+      .range(desde, desde + TAMANO_PAGINA - 1);
+    if (error) throw error;
+
+    for (const row of data ?? []) {
+      const correo = normalizarCorreo(row.email_ejecutivo);
+      if (!ejecutivos.has(correo) || !Number.isInteger(row.slpcode)) continue;
+      if (!correspondencias.has(correo)) {
+        correspondencias.set(correo, new Set<number>());
       }
+      correspondencias.get(correo)!.add(row.slpcode);
+    }
+    if (!data || data.length < TAMANO_PAGINA) break;
+  }
+  return { ejecutivos, correspondencias };
+}
+
+// Solo próximos a vencer, tal como el cron original (no vencidos ni sin fecha).
+async function leerPrecios(db: SupabaseClient, sync: string, hoy: string) {
+  const precios: PrecioSap[] = [];
+  const limite = sumarDias(hoy, 60);
+
+  for (let desde = 0; ; desde += TAMANO_PAGINA) {
+    const { data, error } = await db
+      .from("precios_especiales")
+      .select("codigo_cliente,nombre_cliente,codigo_articulo,descripcion_articulo,precio_especial,fecha_vencimiento")
+      .eq("presente_sap", true)
+      .eq("sincronizado_en", sync)
+      .gte("fecha_vencimiento", hoy)
+      .lte("fecha_vencimiento", limite)
+      .order("codigo_cliente", { ascending: true })
+      .order("codigo_articulo", { ascending: true })
+      .range(desde, desde + TAMANO_PAGINA - 1);
+    if (error) throw error;
+
+    precios.push(...((data ?? []) as PrecioSap[]));
+    if (!data || data.length < TAMANO_PAGINA) break;
+  }
+  return precios;
+}
+
+// La asignación del correo se obtiene de clientes_sn, no del nombre del
+// vendedor en precios ni de una planilla. Mismo criterio que la Nota de Venta.
+async function leerClientesAutorizados(
+  db: SupabaseClient,
+  precios: PrecioSap[],
+  ejecutivos: Map<string, string>,
+  correspondencias: Map<string, Set<number>>
+) {
+  const clientes = new Map<string, ClienteAutorizado>();
+  const codigos = [...new Set(precios.map((p) => p.codigo_cliente))];
+
+  for (let i = 0; i < codigos.length; i += TAMANO_LOTE) {
+    const lote = codigos.slice(i, i + TAMANO_LOTE);
+
+    for (let desde = 0; ; desde += TAMANO_PAGINA) {
+      const { data, error } = await db
+        .from("clientes_sn")
+        .select("codigo_cliente,nombre_cliente,email_ejecutivo,slpcode")
+        .eq("activo", true)
+        .in("codigo_cliente", lote)
+        .order("codigo_cliente", { ascending: true })
+        .range(desde, desde + TAMANO_PAGINA - 1);
+      if (error) throw error;
+
+      for (const row of data ?? []) {
+        const correo = normalizarCorreo(row.email_ejecutivo);
+        const ejecutivo = ejecutivos.get(correo);
+        if (
+          !ejecutivo ||
+          !correspondencias.get(correo)?.has(row.slpcode)
+        ) continue;
+
+        clientes.set(row.codigo_cliente, {
+          nombre: row.nombre_cliente ?? "",
+          correo,
+          ejecutivo,
+        });
+      }
+      if (!data || data.length < TAMANO_PAGINA) break;
     }
   }
-
-  if (cell.length || row.length) {
-    pushCell();
-    pushRow();
-  }
-
-  if (!rows.length) return [];
-
-  const headers = rows[0].map((header) =>
-    header.trim()
-  );
-
-  return rows
-    .slice(1)
-    .filter(
-      (currentRow) =>
-        currentRow &&
-        !currentRow.every((value) => value === "")
-    )
-    .map((currentRow) => {
-      const result: SheetRow = {};
-
-      headers.forEach((header, index) => {
-        result[header] = String(
-          currentRow[index] ?? ""
-        ).trim();
-      });
-
-      return result;
-    });
+  return clientes;
 }
 
-function parseFechaFlexible(value: unknown): Date | null {
-  const raw = String(value ?? "").trim();
+function agruparPrecios(
+  precios: PrecioSap[],
+  clientes: Map<string, ClienteAutorizado>,
+  hoy: string
+) {
+  const agrupados = new Map<string, RegistroVencimiento[]>();
+  let omitidos = 0;
 
-  if (!raw) return null;
+  for (const p of precios) {
+    const cliente = clientes.get(p.codigo_cliente);
+    if (!cliente) {
+      omitidos++;
+      continue;
+    }
 
-  const clean = raw.replace(
-    /[T ]\d{1,2}:\d{2}(:\d{2})?.*$/,
-    ""
-  );
+    const diasRestantes =
+      (fechaCalendarioMs(p.fecha_vencimiento) - fechaCalendarioMs(hoy)) / DIA_MS;
+    if (diasRestantes < 0 || diasRestantes > 60) continue;
 
-  let match = clean.match(
-    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/
-  );
+    const precioEspecial = Number(p.precio_especial);
+    if (!Number.isFinite(precioEspecial)) {
+      throw new Error("Precio SAP inválido");
+    }
 
-  if (match) {
-    return new Date(
-      Number(match[1]),
-      Number(match[2]) - 1,
-      Number(match[3])
+    const registro: RegistroVencimiento = {
+      codigoSN: p.codigo_cliente,
+      nombreSN: cliente.nombre || p.nombre_cliente || "",
+      articulo: p.codigo_articulo,
+      descripcion: p.descripcion_articulo ?? "",
+      precioEspecial,
+      fechaVencimiento: p.fecha_vencimiento.split("-").reverse().join("-"),
+      diasRestantes,
+      ejecutivo: cliente.ejecutivo,
+      correoEjecutivo: cliente.correo,
+    };
+    if (!agrupados.has(cliente.correo)) agrupados.set(cliente.correo, []);
+    agrupados.get(cliente.correo)!.push(registro);
+  }
+
+  for (const registros of agrupados.values()) {
+    registros.sort((a, b) =>
+      a.diasRestantes - b.diasRestantes ||
+      a.codigoSN.localeCompare(b.codigoSN) ||
+      a.articulo.localeCompare(b.articulo)
     );
   }
 
-  match = clean.match(
-    /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/
-  );
-
-  if (match) {
-    let year = Number(match[3]);
-
-    if (year < 100) year += 2000;
-
-    return new Date(
-      year,
-      Number(match[2]) - 1,
-      Number(match[1])
-    );
-  }
-
-  const timestamp = Date.parse(raw);
-
-  return Number.isNaN(timestamp)
-    ? null
-    : new Date(timestamp);
-}
-
-function startOfDay(date: Date) {
-  return new Date(
-    date.getFullYear(),
-    date.getMonth(),
-    date.getDate()
-  ).getTime();
-}
-
-function diasHasta(fecha: Date) {
-  return Math.ceil(
-    (startOfDay(fecha) - startOfDay(new Date())) /
-      86_400_000
-  );
-}
-
-async function leerPreciosEspeciales() {
-  const spreadsheetId =
-    "1UXVAxwzg-Kh7AWCPnPbxbEpzXnRPR2pDBKrRUFNZKZo";
-
-  const gid = "2117069636";
-
-  const url =
-    `https://docs.google.com/spreadsheets/d/` +
-    `${spreadsheetId}/export?format=csv&gid=${gid}`;
-
-  const response = await fetch(url, {
-    cache: "no-store",
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `No se pudo leer la hoja: ${response.status}`
-    );
-  }
-
-  return parseCsv(await response.text());
+  return { agrupados, omitidos };
 }
 
 function construirHtml(
@@ -209,19 +292,19 @@ function construirHtml(
       (registro) => `
         <tr>
           <td style="padding:8px;border:1px solid #ddd;">
-            ${registro.nombreSN}
+            ${escapeHtml(registro.nombreSN)}
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;">
-            ${registro.codigoSN}
+            ${escapeHtml(registro.codigoSN)}
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;">
-            ${registro.articulo}
+            ${escapeHtml(registro.articulo)}
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;">
-            ${registro.descripcion}
+            ${escapeHtml(registro.descripcion)}
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;text-align:right;">
@@ -229,7 +312,7 @@ function construirHtml(
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;text-align:center;">
-            ${registro.fechaVencimiento}
+            ${escapeHtml(registro.fechaVencimiento)}
           </td>
 
           <td style="padding:8px;border:1px solid #ddd;text-align:center;">
@@ -242,7 +325,7 @@ function construirHtml(
 
   return `
     <div style="font-family:Arial,sans-serif;color:#222;">
-      <p>Hola ${ejecutivo || "Ejecutivo"},</p>
+      <p>Hola ${escapeHtml(ejecutivo || "Ejecutivo")},</p>
 
       <p>
         Tienes <strong>${registros.length}</strong>
@@ -256,9 +339,9 @@ function construirHtml(
       </p>
 
       <p>
-        Una vez vencidos, la Nota de Venta dejará de aplicar
-        el precio especial y utilizará el precio base
-        correspondiente.
+        Una vez vencidos, SpartanOne bloqueará la emisión de la
+        Nota de Venta que incluya ese precio especial hasta
+        que se regularice en SAP.
       </p>
 
       <table
@@ -308,186 +391,151 @@ function construirHtml(
   `;
 }
 
+
 export async function GET(request: NextRequest) {
   try {
-    const secret =
-      request.headers.get("authorization");
-
-    if (
-      secret !==
-      `Bearer ${process.env.CRON_SECRET}`
-    ) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "No autorizado",
-        },
-        { status: 401 }
-      );
+    // El cron conserva su URL y autenticación existente.
+    // Si CRON_SECRET falta, se rechaza cualquier solicitud.
+    const secret = process.env.CRON_SECRET;
+    if (!secret || request.headers.get("authorization") !== "Bearer " + secret) {
+      return respuesta({ ok: false, error: "No autorizado" }, 401);
     }
 
-    const rows = await leerPreciosEspeciales();
+    // Simulación segura: calcula destinatarios y totales, pero no envía correos.
+    const dryRun = request.nextUrl.searchParams.get("dryRun") === "true";
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !key) throw new Error("Falta configuración de Supabase");
 
-    const registros: RegistroVencimiento[] = rows
-      .map((row) => {
-        const fecha = parseFechaFlexible(
-          row["Fecha Vencimiento"] ??
-            row["Fecha vencimiento"] ??
-            row["Vencimiento"]
-        );
+    const db = createClient(url, key, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
 
-        if (!fecha) return null;
+    const sync = await ultimaSincronizacion(db);
+    if (!sincronizacionVigente(sync)) {
+      return respuesta({
+        ok: false,
+        error: "Precios especiales sin sincronización reciente; no se envió ningún correo.",
+      }, 503);
+    }
 
-        const diasRestantes = diasHasta(fecha);
+    const hoy = fechaChile();
+    const { ejecutivos, correspondencias } = await leerAutorizaciones(db);
+    const precios = await leerPrecios(db, sync, hoy);
+    const clientes = await leerClientesAutorizados(db, precios, ejecutivos, correspondencias);
+    const { agrupados, omitidos } = agruparPrecios(precios, clientes, hoy);
 
-        const correoEjecutivo = String(
-          row["correo_ejecutivo"] ??
-            row["Correo Ejecutivo"] ??
-            row["Email Ejecutivo"] ??
-            ""
-        )
-          .toLowerCase()
-          .trim();
+    // No enviar un informe incompleto si cambió el snapshot durante la lectura.
+    const syncFinal = await ultimaSincronizacion(db);
+    if (syncFinal !== sync || !sincronizacionVigente(syncFinal)) {
+      return respuesta({
+        ok: false,
+        error: "Los precios se están sincronizando; no se envió ningún correo. Reintentar.",
+      }, 503);
+    }
 
-        return {
-          codigoSN: String(
-            row["Código SN"] ??
-              row["Codigo SN"] ??
-              ""
-          ).trim(),
+    const grupos = [...agrupados.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const totalAlertas = grupos.reduce((n, [, registros]) => n + registros.length, 0);
 
-          nombreSN: String(
-            row["Nombre SN"] ?? ""
-          ).trim(),
+    const base = {
+      source: "supabase",
+      ultimaSincronizacion: sync,
+      ejecutivos: grupos.length,
+      totalAlertas,
+      omitidosSinCarteraValidada: omitidos,
+    };
 
-          articulo: String(
-            row["Número de artículo"] ??
-              row["Numero de articulo"] ??
-              ""
-          ).trim(),
-
-          descripcion: String(
-            row["Descripción del artículo"] ??
-              row["Descripcion del articulo"] ??
-              ""
-          ).trim(),
-
-          precioEspecial: num(
-            row["Precio especial"]
-          ),
-
-          fechaVencimiento:
-            fecha.toLocaleDateString("es-CL"),
-
-          diasRestantes,
-
-          ejecutivo: String(
-            row["ejecutivo"] ??
-              row["Ejecutivo"] ??
-              ""
-          ).trim(),
-
-          correoEjecutivo,
-        };
-      })
-      .filter(
-        (
-          row
-        ): row is NonNullable<typeof row> =>
-          row !== null
-      )
-      .filter(
-        (row) =>
-          Boolean(row.correoEjecutivo) &&
-          row.diasRestantes >= 0 &&
-          row.diasRestantes <= 60
-      );
-
-    const agrupados = registros.reduce<
-      Record<string, RegistroVencimiento[]>
-    >((acc, registro) => {
-      if (!acc[registro.correoEjecutivo]) {
-        acc[registro.correoEjecutivo] = [];
-      }
-
-      acc[registro.correoEjecutivo].push(
-        registro
-      );
-
-      return acc;
-    }, {});
-
-    const resultados = [];
-
-    for (const [
-      correo,
-      registrosEjecutivo,
-    ] of Object.entries(agrupados)) {
-      const ejecutivo =
-        registrosEjecutivo[0]?.ejecutivo ||
-        "Ejecutivo";
-
-      const response = await fetch(
-        new URL(
-          "/api/send-notaventa",
-          request.url
-        ),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            subject:
-              "Precios especiales próximos a vencer",
-
-            message: construirHtml(
-              ejecutivo,
-              registrosEjecutivo
-            ),
-
-            to: correo,
-            cc: undefined,
-            attachments: [],
-
-            replyTo:
-              "no-reply@spartan.cl",
-
-            fromName:
-              "SpartanOne — Alertas de precios",
-          }),
-        }
-      );
-
-      resultados.push({
-        correo,
-        total: registrosEjecutivo.length,
-        enviado: response.ok,
-        detalle: response.ok
-          ? "OK"
-          : await response.text(),
+    if (dryRun) {
+      return respuesta({
+        ok: true,
+        dryRun: true,
+        ...base,
+        resultados: grupos.map(([correo, registros]) => ({
+          correo,
+          total: registros.length,
+          enviado: false,
+          detalle: "Simulación: no se envió correo",
+        })),
       });
     }
 
-    return NextResponse.json({
-      ok: true,
-      ejecutivos: resultados.length,
-      resultados,
-    });
-  } catch (error: any) {
-    console.error(
-      "Error cron precios especiales:",
-      error
-    );
+    if (!grupos.length) {
+      return respuesta({ ok: true, dryRun: false, ...base, resultados: [] });
+    }
 
-    return NextResponse.json(
-      {
-        ok: false,
-        error:
-          error?.message ||
-          "No se pudo ejecutar el proceso",
-      },
-      { status: 500 }
-    );
+    const resendApiKey = process.env.RESEND_API_KEY;
+    if (!resendApiKey) throw new Error("Falta RESEND_API_KEY");
+    const resend = new Resend(resendApiKey);
+
+    // Envío exclusivo de alertas. NO utiliza /api/send-notaventa:
+    // esa ruta exige un PDF y agrega destinatarios de SAC.
+    const resultados: {
+      correo: string;
+      total: number;
+      enviado: boolean;
+      detalle: string;
+    }[] = [];
+
+    for (const [correo, registros] of grupos) {
+      if (resultados.length) {
+        // Separar envíos para reducir el riesgo de alcanzar el límite del proveedor.
+        await new Promise<void>((resolve) => setTimeout(resolve, 650));
+      }
+
+      try {
+        const { data, error } = await resend.emails.send({
+          from: "SpartanOne — Alertas de precios <no-reply@spartan.cl>",
+          to: [correo],
+          replyTo: "no-reply@spartan.cl",
+          subject: "Precios especiales próximos a vencer",
+          html: construirHtml(registros[0].ejecutivo, registros),
+        }, {
+          // Resend retiene la clave durante 24 horas; evita repetir el
+          // mismo informe diario si el cron se ejecuta nuevamente.
+          idempotencyKey: "precios-especiales/" + hoy + "/" + correo,
+        });
+
+        if (error || !data?.id) {
+          resultados.push({
+            correo,
+            total: registros.length,
+            enviado: false,
+            detalle: error?.message ?? "Resend no confirmó el envío",
+          });
+        } else {
+          resultados.push({
+            correo,
+            total: registros.length,
+            enviado: true,
+            detalle: "OK",
+          });
+        }
+      } catch (error) {
+        resultados.push({
+          correo,
+          total: registros.length,
+          enviado: false,
+          detalle: error instanceof Error ? error.message : "Error de envío",
+        });
+      }
+    }
+
+    const fallidos = resultados.filter((r) => !r.enviado).length;
+
+    return respuesta({
+      ok: fallidos === 0,
+      dryRun: false,
+      ...base,
+      enviados: resultados.length - fallidos,
+      fallidos,
+      resultados,
+    }, fallidos ? 502 : 200);
+  } catch (error: unknown) {
+    console.error("Error cron precios especiales:", error);
+    return respuesta({
+      ok: false,
+      error: "No se pudo ejecutar el proceso de alertas de precios",
+    }, 500);
   }
 }
+
